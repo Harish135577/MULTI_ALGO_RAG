@@ -1,0 +1,54 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  extensions = [vector]
+}
+
+model KnowledgeShard {
+  id          String     @id @default(uuid())
+  title       String
+  category    String
+  docCount    Int        @default(0)
+  storageSize String     @default("0 MB")
+  syncStatus  String     @default("Synced")
+  isEncrypted Boolean    @default(false)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  documents   Document[]
+
+  @@map("knowledge_shards")
+}
+
+model Document {
+  id        String          @id @default(uuid())
+  shardId   String
+  filename  String
+  fileType  String
+  fileSize  Int
+  status    String          @default("QUEUED") // QUEUED, PARSING, SYNCED, FAILED
+  createdAt DateTime        @default(now())
+  shard     KnowledgeShard  @relation(fields: [shardId], references: [id], onDelete: Cascade)
+  chunks    DocumentChunk[]
+
+  @@index([shardId])
+  @@map("documents")
+}
+
+model DocumentChunk {
+  id         String                      @id @default(uuid())
+  documentId String
+  shardId    String
+  chunkIndex Int
+  content    String
+  embedding  Unsupported("vector(384)")?
+  createdAt  DateTime                    @default(now())
+  document   Document                    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([shardId])
+  @@index([documentId])
+  @@map("document_chunks")
+}
