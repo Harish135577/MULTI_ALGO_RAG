@@ -1,60 +1,66 @@
-import io
-import csv
-from pypdf import PdfReader
-import docx
-import openpyxl
+import logging
 from sentence_transformers import SentenceTransformer
+from analyzer import analyze_document, DocumentProfile, QuarantineError
+from ucel import extract_with_ucel
 
-# Load the 384-dim embedding model once at startup
+logger = logging.getLogger("ingestion")
+
+# Load local 384-dim embedding model once at startup
 embedder = SentenceTransformer("all-MiniLM-L6-v2")
 
+
+def analyze_and_extract(file_bytes: bytes, filename: str) -> tuple[str, DocumentProfile]:
+    """
+    Runs the full DIA -> UCEL pipeline and returns (extracted_text, profile).
+    """
+    profile = analyze_document(file_bytes, filename)
+    logger.info(
+        f"[DIA] {filename} -> Level={profile.level}, Path={profile.recommended_path}, "
+        f"Pages={profile.pages}, Tables={profile.has_tables}, Images={profile.has_images}"
+    )
+    text = extract_with_ucel(file_bytes, profile)
+    return text, profile
+
+
 def extract_text(file_bytes: bytes, filename: str) -> str:
-    ext = filename.lower().split(".")[-1]
+    """
+    Backwards-compatible entry point used by main.py.
+    Converts QuarantineError to ValueError so existing HTTP 400 handlers catch it cleanly.
+    """
+    try:
+        text, _ = analyze_and_extract(file_bytes, filename)
+        return text
+    except QuarantineError as e:
+        raise ValueError(str(e))
 
-    if ext == "pdf":
-        reader = PdfReader(io.BytesIO(file_bytes))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
 
-    elif ext == "docx":
-        doc = docx.Document(io.BytesIO(file_bytes))
-        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+def chunk_text(text: str, chunk_size: int = 500, overlap: int = 80) -> list[str]:
+    """
+    Splits text into overlapping word chunks while preserving short 1-page documents.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return []
 
-    elif ext == "xlsx":
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-        rows = []
-        for sheet in wb.sheetnames:
-            ws = wb[sheet]
-            for row in ws.iter_rows(values_only=True):
-                row_text = " | ".join(str(cell) for cell in row if cell is not None)
-                if row_text.strip():
-                    rows.append(row_text)
-        return "\n".join(rows)
+    words = cleaned.split()
+    if len(words) <= chunk_size:
+        return [cleaned]
 
-    elif ext == "csv":
-        decoded = file_bytes.decode("utf-8", errors="ignore")
-        reader = csv.reader(io.StringIO(decoded))
-        return "\n".join(" | ".join(row) for row in reader if any(row))
-
-    elif ext in ("txt", "md"):
-        return file_bytes.decode("utf-8", errors="ignore")
-
-    else:
-        raise ValueError(f"Unsupported file format: .{ext}")
-
-def chunk_text(text: str, chunk_size: int = 500, overlap: int = 100) -> list[str]:
-    words = text.split()
     chunks = []
     start = 0
     while start < len(words):
         end = start + chunk_size
-        chunk = " ".join(words[start:end])
-        if chunk.strip():
+        chunk = " ".join(words[start:end]).strip()
+        if chunk:
             chunks.append(chunk)
+        if end >= len(words):
+            break
         start += chunk_size - overlap
     return chunks
 
-def generate_embeddings(chunks: list[str]) -> list[list[float]]:
-    if not chunks:
+
+def generate_embeddings(texts: list[str]) -> list[list[float]]:
+    if not texts:
         return []
-    vectors = embedder.encode(chunks, normalize_embeddings=True)
-    return [v.tolist() for v in vectors]
+    vectors = embedder.encode(texts, batch_size=32, normalize_embeddings=True)
+    return [vec.tolist() for vec in vectors]

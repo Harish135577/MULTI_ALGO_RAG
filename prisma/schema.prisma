@@ -9,32 +9,37 @@ datasource db {
 }
 
 model KnowledgeShard {
-  id          String     @id @default(uuid())
+  id          String                      @id @default(uuid())
   title       String
   category    String
-  docCount    Int        @default(0)
-  storageSize String     @default("0 MB")
-  syncStatus  String     @default("Synced")
-  isEncrypted Boolean    @default(false)
-  createdAt   DateTime   @default(now())
-  updatedAt   DateTime   @updatedAt
+  docCount    Int                         @default(0)
+  storageSize String                      @default("0 MB")
+  syncStatus  String                      @default("Synced")
+  isEncrypted Boolean                     @default(false)
+  centroid    Unsupported("vector(384)")?
+  createdAt   DateTime                    @default(now())
+  updatedAt   DateTime                    @updatedAt
   documents   Document[]
 
   @@map("knowledge_shards")
 }
 
 model Document {
-  id        String          @id @default(uuid())
-  shardId   String
-  filename  String
-  fileType  String
-  fileSize  Int
-  status    String          @default("QUEUED") // QUEUED, PARSING, SYNCED, FAILED
-  createdAt DateTime        @default(now())
-  shard     KnowledgeShard  @relation(fields: [shardId], references: [id], onDelete: Cascade)
-  chunks    DocumentChunk[]
+  id                String          @id @default(uuid())
+  shardId           String
+  filename          String
+  fileType          String
+  fileSize          Int
+  contentHash       String?
+  routingConfidence Float?
+  routingStatus     String          @default("MANUAL") // MANUAL, AUTO_ROUTED, AUTO_CREATED_SHARD, NEEDS_REVIEW
+  status            String          @default("QUEUED") // QUEUED, PARSING, SYNCED, FAILED
+  createdAt         DateTime        @default(now())
+  shard             KnowledgeShard  @relation(fields: [shardId], references: [id], onDelete: Cascade)
+  chunks            DocumentChunk[]
 
   @@index([shardId])
+  @@index([contentHash])
   @@map("documents")
 }
 
