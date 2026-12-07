@@ -5,6 +5,7 @@ import { LucideIcon } from '@/components/LucideIcon';
 import PipelineCanvas from '@/components/PipelineCanvas';
 import ChatMarkdown from '@/components/ChatMarkdown';
 import Gas2TraceBadge, { Gas2Trace } from '@/components/Gas2TraceBadge';
+import WaterBackground from '@/components/WaterBackground';
 
 type OutputFormat = 'Markdown (.md)' | 'JSON (JSONB)' | 'CSV / JSONL';
 
@@ -43,7 +44,7 @@ export default function Workspace() {
   const [showPipeline, setShowPipeline] = useState(false);
   const [isListening, setIsListening] = useState(false);
 
-  // Scraping Racks States (Backed by FastAPI + Supabase)
+  // Scraping Racks States
   const [showScrapingLibrary, setShowScrapingLibrary] = useState(false);
   const [racks, setRacks] = useState<ScrapingRack[]>([]);
   const [loadingRacks, setLoadingRacks] = useState(false);
@@ -242,52 +243,82 @@ export default function Workspace() {
   };
 
   return (
-    <div className="h-screen bg-[#03050a] text-slate-100 flex flex-col font-sans overflow-hidden relative">
-      <div className="absolute inset-0 bg-[linear-gradient(to_right,#80808012_1px,transparent_1px),linear-gradient(to_bottom,#80808012_1px,transparent_1px)] bg-[size:24px_24px] -z-10" />
-      <div className={`absolute top-0 left-0 right-0 h-96 bg-gradient-to-b ${isOnline ? 'from-purple-900/20' : 'from-teal-900/20'} to-transparent -z-10 blur-3xl transition-colors duration-1000`} />
+    <div className="h-screen bg-transparent text-[#0b1f3a] flex flex-col font-sans overflow-hidden relative">
+      {/* Interactive Crystal Water Canvas */}
+      <WaterBackground />
 
-      <header className="flex justify-between items-center px-6 py-4 border-b border-white/10 bg-[#03050a]/80 backdrop-blur-xl z-20">
+      <header className="flex justify-between items-center px-6 py-4 border-b border-white/60 bg-white/55 backdrop-blur-xl shadow-sm z-20">
         <div className="flex items-center gap-4">
-          <Link href="/" className="p-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-slate-300 hover:text-white transition-all">
+          <Link
+            href="/"
+            className="p-2 bg-white/70 hover:bg-white border border-white/80 rounded-xl text-[#0b1f3a] hover:text-[#0266e8] shadow-sm transition-all"
+          >
             <LucideIcon name="ArrowLeft" className="w-4 h-4" />
           </Link>
           <div>
-            <h2 className="font-bold text-sm text-slate-100 tracking-wide">Workspace Phase</h2>
-            <div className={`flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase tracking-wider ${isOnline ? 'text-purple-400' : 'text-teal-400'}`}>
-              <span className={`w-1.5 h-1.5 rounded-full animate-pulse ${isOnline ? 'bg-purple-400' : 'bg-teal-400'}`} />
+            <h2 className="font-bold text-sm text-[#0b1f3a] tracking-wide">Workspace Phase</h2>
+            <div
+              className={`flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase tracking-wider ${
+                isOnline ? 'text-indigo-700' : 'text-[#0245a3]'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                  isOnline ? 'bg-indigo-600' : 'bg-[#0266e8]'
+                }`}
+              />
               {isOnline ? 'Cloud Network Active' : 'Local NPU Isolated'}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-4 bg-[#0a0d14] p-1.5 rounded-2xl border border-white/10 shadow-lg">
-          <div className="flex items-center gap-2 px-3 border-r border-white/10">
-            <LucideIcon name="WifiOff" className={`w-3.5 h-3.5 ${!isOnline ? 'text-teal-400' : 'text-slate-600'}`} />
+        <div className="flex items-center gap-4 bg-white/75 backdrop-blur-md p-1.5 rounded-2xl border border-white/90 shadow-md">
+          <div className="flex items-center gap-2 px-3 border-r border-[#0b1f3a]/10">
+            <LucideIcon
+              name="WifiOff"
+              className={`w-3.5 h-3.5 ${!isOnline ? 'text-[#0266e8]' : 'text-[#335075]/50'}`}
+            />
             <button
               onClick={() => {
                 setIsOnline(!isOnline);
                 setSelectedModel(isOnline ? 'llama3-8b' : 'gemini-1.5-pro');
               }}
-              className={`relative w-10 h-5 rounded-full transition-colors duration-300 ${isOnline ? 'bg-purple-500/30 border border-purple-500/50' : 'bg-teal-500/30 border border-teal-500/50'}`}
+              className={`relative w-10 h-5 rounded-full transition-colors duration-300 ${
+                isOnline
+                  ? 'bg-indigo-500/25 border border-indigo-500/50'
+                  : 'bg-[#0266e8]/20 border border-[#0266e8]/40'
+              }`}
             >
-              <div className={`absolute top-0.5 w-3.5 h-3.5 rounded-full transition-transform duration-300 ${isOnline ? 'translate-x-5 bg-purple-400 shadow-[0_0_10px_#c084fc]' : 'translate-x-1 bg-teal-400 shadow-[0_0_10px_#2dd4bf]'}`} />
+              <div
+                className={`absolute top-0.5 w-3.5 h-3.5 rounded-full transition-transform duration-300 ${
+                  isOnline
+                    ? 'translate-x-5 bg-indigo-600 shadow-sm'
+                    : 'translate-x-1 bg-[#0266e8] shadow-sm'
+                }`}
+              />
             </button>
-            <LucideIcon name="Wifi" className={`w-3.5 h-3.5 ${isOnline ? 'text-purple-400' : 'text-slate-600'}`} />
+            <LucideIcon
+              name="Wifi"
+              className={`w-3.5 h-3.5 ${isOnline ? 'text-indigo-600' : 'text-[#335075]/50'}`}
+            />
           </div>
 
           <div className="flex items-center gap-2 px-2">
-            <LucideIcon name="Cpu" className={`w-4 h-4 ${isOnline ? 'text-purple-400' : 'text-teal-400'}`} />
+            <LucideIcon
+              name="Cpu"
+              className={`w-4 h-4 ${isOnline ? 'text-indigo-600' : 'text-[#0266e8]'}`}
+            />
             <select
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
-              className="bg-transparent text-sm font-bold text-slate-200 focus:outline-none cursor-pointer appearance-none pr-4"
+              className="bg-transparent text-sm font-bold text-[#0b1f3a] focus:outline-none cursor-pointer appearance-none pr-4"
             >
-              <optgroup label="Local (Offline)" className="bg-[#0a0d14] text-teal-400">
+              <optgroup label="Local (Offline)" className="bg-white text-[#0245a3]">
                 <option value="llama3-8b">Llama 3.1 8B</option>
                 <option value="mistral-7b">Mistral 7B</option>
               </optgroup>
               {isOnline && (
-                <optgroup label="Cloud (Online)" className="bg-[#0a0d14] text-purple-400">
+                <optgroup label="Cloud (Online)" className="bg-white text-indigo-700">
                   <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
                   <option value="gpt-4o">GPT-4o</option>
                 </optgroup>
@@ -298,7 +329,7 @@ export default function Workspace() {
       </header>
 
       <div className="flex flex-1 overflow-hidden z-10">
-        <aside className="w-64 border-r border-white/5 bg-[#0a0d14]/60 backdrop-blur-md p-5 flex flex-col hidden md:flex">
+        <aside className="w-64 border-r border-white/60 bg-white/45 backdrop-blur-xl p-5 flex flex-col hidden md:flex">
           <button
             onClick={() =>
               setMessages([
@@ -309,24 +340,24 @@ export default function Workspace() {
                 },
               ])
             }
-            className="w-full py-2.5 bg-white/5 hover:bg-white/10 border border-white/10 transition-all rounded-xl text-sm font-semibold flex items-center gap-3 text-slate-200 mb-8 shadow-sm"
+            className="w-full py-2.5 bg-white/75 hover:bg-white border border-white/90 transition-all rounded-xl text-sm font-semibold flex items-center gap-3 text-[#0b1f3a] mb-8 shadow-sm"
           >
-            <LucideIcon name="Plus" className="w-4 h-4 text-teal-400 ml-3" /> New Chat
+            <LucideIcon name="Plus" className="w-4 h-4 text-[#0266e8] ml-3" /> New Chat
           </button>
 
-          <nav className="space-y-4">
+          <nav className="space-y-3">
             <button
               onClick={() => {
                 fetchRacks();
                 setShowScrapingLibrary(true);
               }}
-              className="flex items-center justify-between text-sm font-medium text-slate-300 hover:text-white transition-colors w-full px-3 py-2.5 rounded-xl hover:bg-white/5 border border-transparent hover:border-white/10"
+              className="flex items-center justify-between text-sm font-semibold text-[#0b1f3a] hover:text-[#0245a3] transition-colors w-full px-3 py-2.5 rounded-xl bg-white/40 hover:bg-white/75 border border-white/60 shadow-sm"
             >
               <span className="flex items-center gap-3">
-                <LucideIcon name="Globe" className="w-4 h-4 text-teal-400" /> Scraping Library
+                <LucideIcon name="Globe" className="w-4 h-4 text-[#0266e8]" /> Scraping Library
               </span>
               {mountedRackIds.length > 0 && (
-                <span className="px-2 py-0.5 rounded-full bg-teal-500/20 border border-teal-500/30 text-teal-300 text-[10px] font-mono font-bold">
+                <span className="px-2 py-0.5 rounded-full bg-[#0266e8]/15 border border-[#0266e8]/30 text-[#0245a3] text-[10px] font-mono font-bold">
                   {mountedRackIds.length}
                 </span>
               )}
@@ -334,7 +365,7 @@ export default function Workspace() {
 
             <button
               onClick={() => setShowPipeline(true)}
-              className="flex items-center gap-3 text-sm font-bold text-teal-400 hover:text-teal-300 transition-colors w-full px-3 py-3 bg-teal-500/10 rounded-xl border border-teal-500/20 shadow-[inset_0_0_15px_rgba(45,212,191,0.05)]"
+              className="flex items-center gap-3 text-sm font-bold text-white hover:bg-[#023e96] transition-colors w-full px-3 py-3 bg-[#0353c2] rounded-xl border border-[#0266e8] shadow-md shadow-[#0353c2]/20"
             >
               <LucideIcon name="Workflow" className="w-4 h-4" /> Pipeline Config
             </button>
@@ -346,26 +377,31 @@ export default function Workspace() {
             {messages.map((msg, idx) => (
               <div key={idx} className={`flex gap-4 ${msg.sender === 'User' ? 'justify-end' : ''}`}>
                 {msg.sender !== 'User' && (
-                  <div className={`w-10 h-10 rounded-xl p-[1px] shrink-0 shadow-lg ${isOnline && msg.sender !== 'System' ? 'bg-gradient-to-br from-purple-500 to-indigo-600 shadow-purple-500/20' : 'bg-gradient-to-br from-teal-500 to-indigo-600 shadow-teal-500/20'}`}>
-                    <div className="w-full h-full bg-[#0a0d14] rounded-xl flex items-center justify-center">
+                  <div className="w-10 h-10 rounded-xl p-[1px] shrink-0 shadow-md bg-gradient-to-br from-[#0266e8] to-[#5da2f8]">
+                    <div className="w-full h-full bg-white/90 rounded-xl flex items-center justify-center">
                       {msg.sender === 'System' ? (
-                        <LucideIcon name="Terminal" className="w-5 h-5 text-teal-400" />
+                        <LucideIcon name="Terminal" className="w-5 h-5 text-[#0266e8]" />
                       ) : (
-                        <LucideIcon name="Bot" className={`w-5 h-5 ${isOnline ? 'text-purple-400' : 'text-teal-400'}`} />
+                        <LucideIcon
+                          name="Bot"
+                          className={`w-5 h-5 ${isOnline ? 'text-indigo-600' : 'text-[#0266e8]'}`}
+                        />
                       )}
                     </div>
                   </div>
                 )}
 
                 <div className="max-w-2xl flex flex-col gap-2">
-                  <div className={`p-4 rounded-2xl backdrop-blur-md text-slate-200 border shadow-xl flex flex-col gap-3 ${
-                    msg.sender === 'User'
-                      ? 'rounded-tr-none bg-teal-500/15 border-teal-500/30'
-                      : 'rounded-tl-none bg-[#0a0d14]/90 border-white/10'
-                  }`}>
+                  <div
+                    className={`p-4 rounded-2xl backdrop-blur-xl border shadow-lg flex flex-col gap-3 ${
+                      msg.sender === 'User'
+                        ? 'rounded-tr-none bg-[#0b4ec2] text-white border-[#0266e8]/50 shadow-[#0b4ec2]/20'
+                        : 'rounded-tl-none bg-white/78 text-[#0b1f3a] border-white/90 shadow-[#0b1f3a]/10'
+                    }`}
+                  >
                     {msg.mcpAction && (
-                      <div className="flex items-center gap-2 w-fit px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-200/90 text-xs font-mono">
-                        <LucideIcon name="FileCode2" className="w-3.5 h-3.5 text-amber-400" />
+                      <div className="flex items-center gap-2 w-fit px-3 py-1.5 rounded-lg bg-[#0266e8]/10 border border-[#0266e8]/25 text-[#0245a3] text-xs font-mono font-semibold">
+                        <LucideIcon name="FileCode2" className="w-3.5 h-3.5 text-[#0266e8]" />
                         Source: {msg.mcpAction}
                       </div>
                     )}
@@ -377,14 +413,21 @@ export default function Workspace() {
                             <Gas2TraceBadge trace={msg.gas2_trace} />
                           </>
                         ) : (
-                          <p className="text-[14px] font-medium leading-relaxed tracking-wide font-mono text-teal-50/90 whitespace-pre-wrap">
+                          <p
+                            className={`text-[14px] font-medium leading-relaxed tracking-wide whitespace-pre-wrap ${
+                              msg.sender === 'User' ? 'text-white' : 'font-mono text-[#0b1f3a]'
+                            }`}
+                          >
                             {msg.text}
                           </p>
                         )}
                       </div>
                       {msg.isLocal && (
-                        <div title="Processed on bare metal" className="mt-1 shrink-0 flex items-center justify-center w-6 h-6 bg-teal-500/10 border border-teal-500/20 rounded-md">
-                          <LucideIcon name="Cpu" className="w-3.5 h-3.5 text-teal-400" />
+                        <div
+                          title="Processed on bare metal"
+                          className="mt-1 shrink-0 flex items-center justify-center w-6 h-6 bg-[#0266e8]/12 border border-[#0266e8]/25 rounded-md"
+                        >
+                          <LucideIcon name="Cpu" className="w-3.5 h-3.5 text-[#0266e8]" />
                         </div>
                       )}
                     </div>
@@ -394,28 +437,28 @@ export default function Workspace() {
             ))}
           </div>
 
-          <div className="p-6 bg-gradient-to-t from-[#03050a] to-transparent">
+          <div className="p-6 bg-gradient-to-t from-[#7eb2f7]/60 via-[#a7cafa]/25 to-transparent">
             {/* Mounted Scraping Racks & Shards Context Bar */}
             <div className="max-w-3xl mx-auto mb-2.5 flex flex-wrap items-center gap-2 px-1">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mr-1">
+              <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-[#0b1f3a]/70 mr-1">
                 Retrieval Racks:
               </span>
               {mountedRacks.length === 0 ? (
-                <span className="text-[11px] font-mono text-slate-500">
+                <span className="text-[11px] font-mono text-[#335075]">
                   None mounted (searching local shards)
                 </span>
               ) : (
                 mountedRacks.map((rack) => (
                   <span
                     key={rack.id}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-500/10 border border-teal-500/30 text-teal-300 text-[11px] font-mono"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/75 border border-[#0266e8]/30 text-[#0245a3] text-[11px] font-mono font-semibold shadow-sm"
                   >
-                    <LucideIcon name="Globe" className="w-3 h-3 text-teal-400" />
+                    <LucideIcon name="Globe" className="w-3 h-3 text-[#0266e8]" />
                     {rack.name}
                     <button
                       onClick={() => toggleMountRack(rack.id)}
                       title="Unmount rack"
-                      className="ml-0.5 text-teal-400/70 hover:text-red-400 transition-colors"
+                      className="ml-0.5 text-[#0245a3]/70 hover:text-red-600 transition-colors"
                     >
                       <LucideIcon name="X" className="w-3 h-3" />
                     </button>
@@ -426,13 +469,13 @@ export default function Workspace() {
               {mountedShardIds.map((shardId) => (
                 <span
                   key={shardId}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-400/30 text-indigo-200 text-[11px] font-mono"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0353c2] border border-[#0245a3] text-white text-[11px] font-mono font-semibold shadow-sm"
                 >
                   Shard: {shardId.slice(0, 8)}
                   <button
                     onClick={() => handleUnmountShard(shardId)}
                     title="Unmount shard (switch to global GAS² routing)"
-                    className="ml-0.5 text-indigo-300/70 hover:text-red-400 transition-colors"
+                    className="ml-0.5 text-white/80 hover:text-red-200 transition-colors"
                   >
                     <LucideIcon name="X" className="w-3 h-3" />
                   </button>
@@ -441,14 +484,20 @@ export default function Workspace() {
 
               <button
                 onClick={() => setShowScrapingLibrary(true)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-[11px] font-mono transition-colors"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/70 hover:bg-white border border-white/90 text-[#0b1f3a] text-[11px] font-mono font-semibold shadow-sm transition-colors"
               >
-                <LucideIcon name="Plus" className="w-3 h-3 text-teal-400" /> Select Racks
+                <LucideIcon name="Plus" className="w-3 h-3 text-[#0266e8]" /> Select Racks
               </button>
             </div>
 
-            <div className={`max-w-3xl mx-auto bg-[#0a0d14]/90 backdrop-blur-xl rounded-2xl border p-2 flex items-center gap-2 transition-all duration-300 ${isListening ? 'border-rose-500/50 shadow-[0_0_30px_rgba(244,63,94,0.2)]' : 'border-white/10 shadow-[0_0_30px_rgba(0,0,0,0.5)] focus-within:border-teal-500/50'}`}>
-              <button className="p-2.5 bg-white/5 hover:bg-white/10 rounded-xl text-slate-300 transition-all">
+            <div
+              className={`max-w-3xl mx-auto bg-white/80 backdrop-blur-xl rounded-2xl border p-2 flex items-center gap-2 transition-all duration-300 shadow-lg ${
+                isListening
+                  ? 'border-rose-500 shadow-rose-500/20'
+                  : 'border-white/95 focus-within:border-[#0266e8] focus-within:ring-2 focus-within:ring-[#0266e8]/20'
+              }`}
+            >
+              <button className="p-2.5 bg-[#0266e8]/10 hover:bg-[#0266e8]/20 rounded-xl text-[#0245a3] transition-all">
                 <LucideIcon name="Plus" className="w-5 h-5" />
               </button>
 
@@ -460,7 +509,9 @@ export default function Workspace() {
                       <span className="w-1 h-5 bg-rose-500 rounded-sm animate-pulse" style={{ animationDelay: '150ms' }} />
                       <span className="w-1 h-3 bg-rose-500 rounded-sm animate-pulse" style={{ animationDelay: '300ms' }} />
                     </div>
-                    <span className="text-sm font-medium text-rose-400 font-mono animate-pulse">Listening via local NLP...</span>
+                    <span className="text-sm font-medium text-rose-600 font-mono animate-pulse">
+                      Listening via local NLP...
+                    </span>
                   </div>
                 ) : (
                   <input
@@ -469,19 +520,30 @@ export default function Workspace() {
                     onChange={(e) => setQueryInput(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && handleSendQuery()}
                     placeholder="Ask a question about your mounted scraping racks or shards..."
-                    className="w-full bg-transparent border-0 focus:ring-0 text-sm font-medium focus:outline-none text-white placeholder-slate-500 px-3"
+                    className="w-full bg-transparent border-0 focus:ring-0 text-sm font-medium focus:outline-none text-[#0b1f3a] placeholder-[#335075]/70 px-3"
                   />
                 )}
               </div>
 
-              <button onClick={() => setIsListening(!isListening)} className={`p-3 rounded-xl transition-all shadow-lg hover:scale-105 ${isListening ? 'bg-rose-500/20 text-rose-400 border border-rose-500/50 shadow-rose-500/30' : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white border border-transparent'}`}>
+              <button
+                onClick={() => setIsListening(!isListening)}
+                className={`p-3 rounded-xl transition-all shadow-sm hover:scale-105 ${
+                  isListening
+                    ? 'bg-rose-500/15 text-rose-600 border border-rose-500/40'
+                    : 'bg-[#0b1f3a]/5 text-[#335075] hover:bg-[#0b1f3a]/10 hover:text-[#0b1f3a]'
+                }`}
+              >
                 <LucideIcon name={isListening ? 'MicOff' : 'Mic'} className="w-4 h-4" />
               </button>
 
               <button
                 onClick={handleSendQuery}
                 disabled={isSending}
-                className={`p-3 font-black rounded-xl transition-all shadow-lg hover:scale-105 disabled:opacity-50 ${isOnline ? 'bg-purple-500 hover:bg-purple-400 text-white' : 'bg-teal-500 hover:bg-teal-400 text-slate-950'}`}
+                className={`p-3 font-black rounded-xl transition-all shadow-md hover:scale-105 disabled:opacity-50 ${
+                  isOnline
+                    ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                    : 'bg-[#0353c2] hover:bg-[#023e96] text-white'
+                }`}
               >
                 <LucideIcon name="SendHorizontal" className="w-4 h-4" />
               </button>
@@ -492,53 +554,57 @@ export default function Workspace() {
 
       {/* Dedicated Scraping Racks Library Modal */}
       {showScrapingLibrary && (
-        <div className="absolute inset-0 z-40 bg-[#03050a]/95 backdrop-blur-2xl flex items-center justify-center p-8 animate-in fade-in duration-300">
-          <div className="w-full max-w-5xl h-full max-h-[85vh] bg-[#0a0d14] border border-white/10 rounded-[2rem] shadow-2xl flex flex-col relative overflow-hidden">
-
+        <div className="absolute inset-0 z-40 bg-[#0b1f3a]/35 backdrop-blur-md flex items-center justify-center p-8 animate-in fade-in duration-300">
+          <div className="w-full max-w-5xl h-full max-h-[85vh] bg-white/88 backdrop-blur-2xl border border-white rounded-[2rem] shadow-2xl flex flex-col relative overflow-hidden text-[#0b1f3a]">
             {/* Header */}
-            <div className="flex justify-between items-center p-8 border-b border-white/5">
+            <div className="flex justify-between items-center p-8 border-b border-[#0b1f3a]/10">
               <div className="flex items-center gap-4">
-                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-400 to-cyan-500 p-[1px]">
-                  <div className="w-full h-full bg-[#0a0d14] rounded-2xl flex items-center justify-center">
-                    <LucideIcon name="Server" className="w-6 h-6 text-teal-400" />
+                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#0266e8] to-[#5da2f8] p-[1px]">
+                  <div className="w-full h-full bg-white rounded-2xl flex items-center justify-center">
+                    <LucideIcon name="Server" className="w-6 h-6 text-[#0266e8]" />
                   </div>
                 </div>
                 <div>
-                  <h2 className="text-2xl font-black text-white tracking-wide">Web Scraping Racks</h2>
-                  <p className="text-sm text-slate-400 font-mono mt-1">Crawl targets, export datasets, or select racks to mount into Workspace</p>
+                  <h2 className="text-2xl font-black text-[#0b1f3a] tracking-wide">Web Scraping Racks</h2>
+                  <p className="text-sm text-[#335075] font-mono mt-1">
+                    Crawl targets, export datasets, or select racks to mount into Workspace
+                  </p>
                 </div>
               </div>
 
               <div className="flex items-center gap-4">
                 <button
                   onClick={() => setShowAddRackModal(true)}
-                  className="px-4 py-2.5 bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold rounded-xl text-sm flex items-center gap-2 transition-all shadow-lg shadow-teal-500/20"
+                  className="px-4 py-2.5 bg-[#0353c2] hover:bg-[#023e96] text-white font-bold rounded-xl text-sm flex items-center gap-2 transition-all shadow-md"
                 >
                   <LucideIcon name="Plus" className="w-4 h-4" /> Create Rack
                 </button>
-                <button onClick={() => setShowScrapingLibrary(false)} className="p-3 bg-white/5 hover:bg-red-500/20 text-slate-400 hover:text-red-400 rounded-xl transition-all border border-transparent hover:border-red-500/30">
+                <button
+                  onClick={() => setShowScrapingLibrary(false)}
+                  className="p-3 bg-[#0b1f3a]/5 hover:bg-red-500/15 text-[#335075] hover:text-red-600 rounded-xl transition-all"
+                >
                   <LucideIcon name="X" className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
             {crawlNotice && (
-              <div className="mx-8 mt-4 px-4 py-2.5 rounded-xl bg-teal-500/10 border border-teal-500/30 text-teal-300 text-xs font-mono flex items-center justify-between">
+              <div className="mx-8 mt-4 px-4 py-2.5 rounded-xl bg-[#0266e8]/10 border border-[#0266e8]/30 text-[#0245a3] text-xs font-mono font-semibold flex items-center justify-between">
                 <span>{crawlNotice}</span>
-                <button onClick={() => setCrawlNotice(null)} className="text-teal-400 hover:text-white">
+                <button onClick={() => setCrawlNotice(null)} className="text-[#0245a3] hover:text-[#0b1f3a]">
                   <LucideIcon name="X" className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
 
-            {/* Racks List Grid (Fixed height & smooth top-to-bottom scroll) */}
+            {/* Racks List Grid */}
             <div className="p-8 grid grid-cols-1 md:grid-cols-2 gap-6 overflow-y-auto flex-1 content-start auto-rows-max">
               {loadingRacks && racks.length === 0 ? (
-                <div className="col-span-2 text-center py-12 text-slate-400 font-mono text-sm">
-                  Loading scraping racks from Supabase...
+                <div className="col-span-2 text-center py-12 text-[#335075] font-mono text-sm">
+                  Loading scraping racks...
                 </div>
               ) : racks.length === 0 ? (
-                <div className="col-span-2 text-center py-12 text-slate-400 font-mono text-sm">
+                <div className="col-span-2 text-center py-12 text-[#335075] font-mono text-sm">
                   No scraping racks yet. Click &ldquo;+ Create Rack&rdquo; to add your first URL target.
                 </div>
               ) : (
@@ -549,54 +615,65 @@ export default function Workspace() {
                     <div
                       key={rack.id}
                       onClick={() => toggleMountRack(rack.id)}
-                      className={`p-6 rounded-2xl border transition-all flex flex-col justify-between cursor-pointer ${
+                      className={`p-6 rounded-2xl border-2 transition-all flex flex-col justify-between cursor-pointer ${
                         isMounted
-                          ? 'bg-teal-500/[0.06] border-teal-400/60 shadow-[0_0_25px_rgba(45,212,191,0.12)]'
-                          : 'bg-white/[0.02] border-white/10 hover:border-white/25'
+                          ? 'bg-white border-[#0266e8] shadow-lg shadow-[#0266e8]/15'
+                          : 'bg-white/65 border-white hover:border-[#0266e8]/40 shadow-sm'
                       }`}
                     >
                       <div>
                         <div className="flex justify-between items-start mb-4">
                           <div className="flex items-center gap-3">
-                            <div className={`p-2.5 rounded-xl border ${isMounted ? 'bg-teal-500/20 border-teal-400/40 text-teal-300' : 'bg-teal-500/10 border-teal-500/20 text-teal-400'}`}>
+                            <div
+                              className={`p-2.5 rounded-xl border ${
+                                isMounted
+                                  ? 'bg-[#0266e8]/15 border-[#0266e8]/40 text-[#0245a3]'
+                                  : 'bg-[#0266e8]/8 border-[#0266e8]/20 text-[#0266e8]'
+                              }`}
+                            >
                               <LucideIcon name="Globe" className="w-5 h-5" />
                             </div>
                             <div>
-                              <h3 className="text-lg font-bold text-white">{rack.name}</h3>
-                              <span className="text-xs font-mono text-teal-400 truncate block max-w-[240px]">{rack.url}</span>
+                              <h3 className="text-lg font-bold text-[#0b1f3a]">{rack.name}</h3>
+                              <span className="text-xs font-mono text-[#0266e8] truncate block max-w-[240px]">
+                                {rack.url}
+                              </span>
                             </div>
                           </div>
                           <button
                             onClick={(e) => toggleRackStatus(e, rack.id)}
                             className={`px-2.5 py-1 rounded-md border text-[10px] font-mono font-bold uppercase transition-colors ${
                               rack.status === 'Active'
-                                ? 'bg-teal-500/10 text-teal-400 border-teal-500/20 hover:bg-teal-500/20'
-                                : 'bg-white/5 text-slate-400 border-white/10 hover:text-slate-200'
+                                ? 'bg-emerald-600/12 text-emerald-800 border-emerald-600/30'
+                                : 'bg-[#0b1f3a]/5 text-[#335075] border-[#0b1f3a]/15'
                             }`}
                           >
                             {rack.status}
                           </button>
                         </div>
 
-                        {/* Rack Constraints & Output Format Display */}
-                        <div className="grid grid-cols-3 gap-2 p-3 bg-black/40 rounded-xl border border-white/5 my-4 font-mono text-xs">
+                        <div className="grid grid-cols-3 gap-2 p-3 bg-[#e8f3ff]/80 rounded-xl border border-[#0266e8]/15 my-4 font-mono text-xs">
                           <div className="flex flex-col">
-                            <span className="text-[10px] text-slate-500 uppercase">Max Data</span>
-                            <span className="text-slate-200 font-bold">{rack.maxDataMb} MB</span>
+                            <span className="text-[10px] text-[#335075] uppercase">Max Data</span>
+                            <span className="text-[#0b1f3a] font-bold">{rack.maxDataMb} MB</span>
                           </div>
                           <div className="flex flex-col">
-                            <span className="text-[10px] text-slate-500 uppercase">Max File Size</span>
-                            <span className="text-slate-200 font-bold">{rack.maxFileSizeMb} MB</span>
+                            <span className="text-[10px] text-[#335075] uppercase">Max File Size</span>
+                            <span className="text-[#0b1f3a] font-bold">{rack.maxFileSizeMb} MB</span>
                           </div>
                           <div className="flex flex-col">
-                            <span className="text-[10px] text-slate-500 uppercase">Pages Indexed</span>
-                            <span className="text-teal-400 font-bold">{rack.pagesIndexed ?? 0}</span>
+                            <span className="text-[10px] text-[#335075] uppercase">Pages Indexed</span>
+                            <span className="text-[#0266e8] font-bold">{rack.pagesIndexed ?? 0}</span>
                           </div>
                         </div>
                       </div>
 
-                      <div className="flex justify-between items-center pt-3 border-t border-white/5 gap-2">
-                        <span className={`inline-flex items-center gap-1.5 text-xs font-mono font-bold ${isMounted ? 'text-teal-300' : 'text-slate-500'}`}>
+                      <div className="flex justify-between items-center pt-3 border-t border-[#0b1f3a]/10 gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-xs font-mono font-bold ${
+                            isMounted ? 'text-[#0245a3]' : 'text-[#335075]'
+                          }`}
+                        >
                           <LucideIcon name={isMounted ? 'CheckCircle2' : 'Circle'} className="w-4 h-4" />
                           {isMounted ? 'Mounted' : 'Click to Mount'}
                         </span>
@@ -605,27 +682,27 @@ export default function Workspace() {
                           <button
                             onClick={(e) => handleCrawlRack(e, rack.id)}
                             disabled={isCrawling}
-                            className="text-xs font-mono text-teal-300 hover:text-teal-200 disabled:opacity-50"
+                            className="text-xs font-mono font-semibold text-[#0266e8] hover:text-[#0245a3] disabled:opacity-50"
                           >
                             {isCrawling ? 'Crawling...' : 'Crawl Now'}
                           </button>
                           <a
                             href={`${API_BASE}/api/racks/${rack.id}/export?format=jsonl`}
                             onClick={(e) => e.stopPropagation()}
-                            className="text-xs font-mono text-slate-300 hover:text-white"
+                            className="text-xs font-mono text-[#335075] hover:text-[#0b1f3a]"
                           >
                             JSONL
                           </a>
                           <a
                             href={`${API_BASE}/api/racks/${rack.id}/export?format=csv`}
                             onClick={(e) => e.stopPropagation()}
-                            className="text-xs font-mono text-slate-300 hover:text-white"
+                            className="text-xs font-mono text-[#335075] hover:text-[#0b1f3a]"
                           >
                             CSV
                           </a>
                           <button
                             onClick={(e) => handleRemoveRack(e, rack.id)}
-                            className="text-xs text-red-400 hover:text-red-300 flex items-center gap-1"
+                            className="text-xs text-red-600 hover:text-red-700 flex items-center gap-1"
                           >
                             <LucideIcon name="Trash2" className="w-3.5 h-3.5" /> Remove
                           </button>
@@ -637,57 +714,90 @@ export default function Workspace() {
               )}
             </div>
 
-            {/* Modal Footer: Apply & Return to Workspace */}
-            <div className="flex items-center justify-between px-8 py-5 border-t border-white/10 bg-black/40">
-              <div className="text-xs font-mono text-slate-400">
-                <span className="text-teal-400 font-bold">{mountedRackIds.length}</span> rack(s) selected for Workspace retrieval
+            {/* Modal Footer */}
+            <div className="flex items-center justify-between px-8 py-5 border-t border-[#0b1f3a]/10 bg-white/60">
+              <div className="text-xs font-mono text-[#335075]">
+                <span className="text-[#0266e8] font-bold">{mountedRackIds.length}</span> rack(s) selected for Workspace retrieval
               </div>
               <button
                 onClick={() => setShowScrapingLibrary(false)}
-                className="px-6 py-2.5 bg-teal-500 hover:bg-teal-400 text-slate-950 font-black rounded-xl text-xs uppercase tracking-wider flex items-center gap-2 transition-all shadow-lg shadow-teal-500/20"
+                className="px-6 py-2.5 bg-[#0353c2] hover:bg-[#023e96] text-white font-black rounded-xl text-xs uppercase tracking-wider flex items-center gap-2 transition-all shadow-md"
               >
                 Apply to Workspace ({mountedRackIds.length})
                 <LucideIcon name="ArrowRight" className="w-4 h-4" />
               </button>
             </div>
-
           </div>
         </div>
       )}
 
       {/* Create Scraping Rack Modal */}
       {showAddRackModal && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md animate-in fade-in">
-          <div className="w-[500px] bg-[#0a0d14] border border-teal-500/30 rounded-2xl shadow-[0_0_50px_rgba(45,212,191,0.15)] p-8 relative overflow-hidden animate-in zoom-in-95 duration-200">
-            <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-teal-400 to-cyan-500" />
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-[#0b1f3a]/40 backdrop-blur-md animate-in fade-in">
+          <div className="w-[500px] bg-white/95 backdrop-blur-xl border border-white rounded-2xl shadow-2xl p-8 relative overflow-hidden animate-in zoom-in-95 duration-200 text-[#0b1f3a]">
+            <div className="absolute top-0 left-0 right-0 h-1.5 bg-gradient-to-r from-[#0353c2] to-[#5da2f8]" />
 
-            <h3 className="text-xl font-black text-white mb-2">Create Scraping Rack</h3>
-            <p className="text-sm text-slate-400 mb-6">Configure target URL, storage caps, and output format for this scraping node.</p>
+            <h3 className="text-xl font-black text-[#0b1f3a] mb-2">Create Scraping Rack</h3>
+            <p className="text-sm text-[#335075] mb-6">
+              Configure target URL, storage caps, and output format for this scraping node.
+            </p>
 
             <div className="space-y-4 mb-6">
               <div>
-                <label className="block text-xs font-mono text-slate-400 uppercase mb-1">Rack Name</label>
-                <input type="text" placeholder="e.g. FastAPI Docs" value={newRackName} onChange={(e) => setNewRackName(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-teal-500" />
+                <label className="block text-xs font-mono font-semibold text-[#335075] uppercase mb-1">
+                  Rack Name
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. FastAPI Docs"
+                  value={newRackName}
+                  onChange={(e) => setNewRackName(e.target.value)}
+                  className="w-full bg-[#e8f3ff]/60 border border-[#0266e8]/25 rounded-xl px-4 py-2.5 text-sm text-[#0b1f3a] focus:outline-none focus:border-[#0266e8]"
+                />
               </div>
 
               <div>
-                <label className="block text-xs font-mono text-slate-400 uppercase mb-1">Target URL</label>
-                <input type="text" placeholder="https://fastapi.tiangolo.com" value={newRackUrl} onChange={(e) => setNewRackUrl(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-teal-500 font-mono text-xs" />
+                <label className="block text-xs font-mono font-semibold text-[#335075] uppercase mb-1">
+                  Target URL
+                </label>
+                <input
+                  type="text"
+                  placeholder="https://fastapi.tiangolo.com"
+                  value={newRackUrl}
+                  onChange={(e) => setNewRackUrl(e.target.value)}
+                  className="w-full bg-[#e8f3ff]/60 border border-[#0266e8]/25 rounded-xl px-4 py-2.5 text-sm text-[#0b1f3a] focus:outline-none focus:border-[#0266e8] font-mono text-xs"
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[10px] font-mono text-slate-400 uppercase mb-1">Max Data Cap (MB)</label>
-                  <input type="text" value={newMaxDataSize} onChange={(e) => setNewMaxDataSize(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-teal-500 font-mono" />
+                  <label className="block text-[10px] font-mono font-semibold text-[#335075] uppercase mb-1">
+                    Max Data Cap (MB)
+                  </label>
+                  <input
+                    type="text"
+                    value={newMaxDataSize}
+                    onChange={(e) => setNewMaxDataSize(e.target.value)}
+                    className="w-full bg-[#e8f3ff]/60 border border-[#0266e8]/25 rounded-xl px-3 py-2 text-xs text-[#0b1f3a] focus:outline-none focus:border-[#0266e8] font-mono"
+                  />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-mono text-slate-400 uppercase mb-1">Max File Size (MB)</label>
-                  <input type="text" value={newMaxFileSize} onChange={(e) => setNewMaxFileSize(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-teal-500 font-mono" />
+                  <label className="block text-[10px] font-mono font-semibold text-[#335075] uppercase mb-1">
+                    Max File Size (MB)
+                  </label>
+                  <input
+                    type="text"
+                    value={newMaxFileSize}
+                    onChange={(e) => setNewMaxFileSize(e.target.value)}
+                    className="w-full bg-[#e8f3ff]/60 border border-[#0266e8]/25 rounded-xl px-3 py-2 text-xs text-[#0b1f3a] focus:outline-none focus:border-[#0266e8] font-mono"
+                  />
                 </div>
               </div>
 
               <div>
-                <label className="block text-[10px] font-mono text-slate-400 uppercase mb-2">Output Format</label>
+                <label className="block text-[10px] font-mono font-semibold text-[#335075] uppercase mb-2">
+                  Output Format
+                </label>
                 <div className="grid grid-cols-3 gap-2">
                   {OUTPUT_FORMATS.map((fmt) => {
                     const selected = newOutputFormat === fmt.value;
@@ -698,12 +808,12 @@ export default function Workspace() {
                         onClick={() => setNewOutputFormat(fmt.value)}
                         className={`p-2.5 rounded-xl border text-left transition-all ${
                           selected
-                            ? 'bg-teal-500/15 border-teal-400 text-teal-300'
-                            : 'bg-white/5 border-white/10 text-slate-400 hover:border-white/20'
+                            ? 'bg-[#0266e8]/12 border-[#0266e8] text-[#0245a3]'
+                            : 'bg-[#e8f3ff]/40 border-[#0b1f3a]/15 text-[#335075] hover:border-[#0266e8]/40'
                         }`}
                       >
                         <div className="text-[11px] font-mono font-bold">{fmt.value}</div>
-                        <div className="text-[9px] text-slate-400 mt-1 leading-tight">{fmt.hint}</div>
+                        <div className="text-[9px] text-[#335075] mt-1 leading-tight">{fmt.hint}</div>
                       </button>
                     );
                   })}
@@ -712,8 +822,18 @@ export default function Workspace() {
             </div>
 
             <div className="flex gap-3">
-              <button onClick={() => setShowAddRackModal(false)} className="flex-1 py-3 bg-white/5 hover:bg-white/10 text-white font-bold rounded-xl transition-colors text-sm">Cancel</button>
-              <button onClick={handleCreateRack} className="flex-1 py-3 bg-teal-600 hover:bg-teal-500 text-slate-950 font-bold rounded-xl transition-colors shadow-lg shadow-teal-600/20 text-sm">Deploy Rack</button>
+              <button
+                onClick={() => setShowAddRackModal(false)}
+                className="flex-1 py-3 bg-[#0b1f3a]/8 hover:bg-[#0b1f3a]/15 text-[#0b1f3a] font-bold rounded-xl transition-colors text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateRack}
+                className="flex-1 py-3 bg-[#0353c2] hover:bg-[#023e96] text-white font-bold rounded-xl transition-colors shadow-md text-sm"
+              >
+                Deploy Rack
+              </button>
             </div>
           </div>
         </div>
