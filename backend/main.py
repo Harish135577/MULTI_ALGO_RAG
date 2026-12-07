@@ -1,18 +1,34 @@
 import os
+from dotenv import load_dotenv
+load_dotenv(dotenv_path="../.env")
+
+import csv
+import io
+import json
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
+
 import numpy as np
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import psycopg2
 from psycopg2.extras import RealDictCursor, execute_values
-from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from analyzer import QuarantineError
+from crawler import crawl_rack
+from cskg import (
+    ensure_cskg_tables,
+    register_shard_entities,
+    update_cskg_edges_for_shard,
+    get_full_cskg,
+)
+from evolution import maybe_split_shard
 from ingestion import analyze_and_extract, chunk_text, generate_embeddings
+from retrieval import run_gas2_retrieval, synthesize_grounded_answer
 from router import (
     HIGH_CONFIDENCE,
     MERGE_THRESHOLD,
@@ -27,8 +43,8 @@ from router import (
     blend_centroid,
     spherical_two_means,
 )
+from sfe import compute_semantic_fingerprint, extract_entities
 
-load_dotenv(dotenv_path="../.env")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 app = FastAPI(title="S-MRAG Multi-Algo Engine")
@@ -90,6 +106,22 @@ class ShardUpdate(BaseModel):
 class DocumentCopyRequest(BaseModel):
     target_shard_id: str
 
+
+class CreateRackRequest(BaseModel):
+    name: str
+    url: str
+    maxDataMb: float = 500.0
+    maxFileSizeMb: float = 10.0
+    outputFormat: str = "Markdown (.md)"
+
+
+class ChatQueryRequest(BaseModel):
+    query: str
+    rack_ids: List[str] = []
+    shard_ids: List[str] = []
+    model: str = "llama3-8b"
+    online: bool = False
+    top_k: int = 5
 
 @app.get("/api/health")
 def health_check():
@@ -263,7 +295,7 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
         doc_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
 
-        # 3. Store Document, Chunks & Telemetry
+        # 3. Store Document, Chunks, Telemetry & CSKG Links
         with conn.cursor() as cur:
             cur.execute(
                 '''
@@ -297,6 +329,10 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
                 (format_storage_size(total_bytes), now, shard_id)
             )
             log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, 0.0, len(chunks))
+
+            manual_entities = extract_entities(raw_text)
+            register_shard_entities(cur, shard_id, manual_entities)
+            cskg_edges = update_cskg_edges_for_shard(cur, shard_id)
             conn.commit()
 
         return {
@@ -305,7 +341,9 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
             "shard_id": shard_id,
             "filename": filename,
             "dia_level": profile.level,
-            "chunks_stored": len(chunks)
+            "chunks_stored": len(chunks),
+            "entities_detected": manual_entities[:8],
+            "cskg_links_updated": len(cskg_edges),
         }
     finally:
         conn.close()
@@ -369,10 +407,10 @@ async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create
                     results.append({"filename": filename, "action": "FAILED", "error": "No readable text.", "confidence": 0.0, "chunks_stored": 0})
                     continue
 
-                # 3. Head-Salient-Tail Fingerprinting & Adaptive Welford Routing
+                # 3. GAS²-RAG 4-Part Semantic Fingerprinting & Adaptive Welford Routing
                 t_route = time.perf_counter()
-                fingerprint_text = build_semantic_fingerprint(filename, raw_text)
-                fingerprint_vec = generate_shard_centroid_from_text(fingerprint_text)
+                fp_result = compute_semantic_fingerprint(filename, file_ext, raw_text)
+                fingerprint_vec = fp_result["vector"]
                 fp_pg = vec_to_pg(fingerprint_vec)
 
                 cur.execute('SELECT id, title, category FROM knowledge_shards WHERE centroid IS NULL;')
@@ -483,6 +521,13 @@ async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create
                     (format_storage_size(total_bytes), now, target_shard_id)
                 )
                 log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, route_ms, len(chunks))
+
+                # 4. Self-Evolving Shard Split & CSKG Edge Update
+                split_info = maybe_split_shard(cur, target_shard_id, now)
+                register_shard_entities(cur, target_shard_id, fp_result["entities"])
+                cskg_edges = update_cskg_edges_for_shard(cur, target_shard_id)
+                if split_info and split_info.get("new_shard_id"):
+                    update_cskg_edges_for_shard(cur, split_info["new_shard_id"])
                 conn.commit()
 
                 results.append({
@@ -492,7 +537,10 @@ async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create
                     "shard_id": target_shard_id,
                     "shard_title": target_shard_title,
                     "confidence": confidence,
-                    "chunks_stored": len(chunks)
+                    "chunks_stored": len(chunks),
+                    "entities_detected": fp_result["entities"][:8],
+                    "shard_evolved": split_info,
+                    "cskg_links_updated": len(cskg_edges),
                 })
 
         return {"status": "completed", "processed": len(results), "results": results}
@@ -665,5 +713,198 @@ def copy_document(document_id: str, payload: DocumentCopyRequest):
             conn.commit()
 
         return {"status": "copied", "new_document_id": new_doc_id, "target_shard_id": target_shard_id, "filename": new_filename, "chunks_copied": len(src_chunks)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/racks")
+def list_racks():
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute('SELECT * FROM scraping_racks ORDER BY "createdAt" DESC;')
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+@app.post("/api/racks")
+def create_rack(payload: CreateRackRequest):
+    rack_id = f"rack-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc)
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                '''
+                INSERT INTO scraping_racks
+                (id, name, url, status, "maxDataMb", "maxFileSizeMb", "outputFormat", "createdAt", "updatedAt")
+                VALUES (%s, %s, %s, 'Active', %s, %s, %s, %s, %s)
+                RETURNING *;
+                ''',
+                (rack_id, payload.name, payload.url, payload.maxDataMb, payload.maxFileSizeMb, payload.outputFormat, now, now),
+            )
+            rack = cur.fetchone()
+            conn.commit()
+            return rack
+    finally:
+        conn.close()
+
+
+@app.patch("/api/racks/{rack_id}/status")
+def toggle_rack_status(rack_id: str):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                '''
+                UPDATE scraping_racks
+                SET status = CASE WHEN status = 'Active' THEN 'Idle' ELSE 'Active' END,
+                    "updatedAt" = NOW()
+                WHERE id = %s
+                RETURNING *;
+                ''',
+                (rack_id,),
+            )
+            rack = cur.fetchone()
+            if not rack:
+                raise HTTPException(status_code=404, detail="Rack not found")
+            conn.commit()
+            return rack
+    finally:
+        conn.close()
+
+
+@app.delete("/api/racks/{rack_id}")
+def delete_rack(rack_id: str):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute('DELETE FROM scraping_racks WHERE id = %s RETURNING id;', (rack_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="Rack not found")
+            conn.commit()
+            return {"status": "deleted", "id": rack_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/racks/{rack_id}/crawl")
+async def trigger_rack_crawl(rack_id: str, max_pages: int = 20):
+    conn = get_db_connection()
+    try:
+        result = await crawl_rack(conn, rack_id, max_pages_safety=max_pages)
+        return result
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    finally:
+        conn.close()
+
+
+@app.get("/api/racks/{rack_id}/export")
+def export_rack_data(rack_id: str, format: str = "jsonl"):
+    """Locked Output Standard #3: Dynamic on-demand CSV / JSONL export."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                '''
+                SELECT "chunkIndex", content, metadata, "createdAt"
+                FROM document_chunks
+                WHERE "rackId" = %s
+                ORDER BY "createdAt" ASC, "chunkIndex" ASC;
+                ''',
+                (rack_id,),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    if format.lower() == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["source_url", "title", "dia_level", "chunk_index", "content", "scraped_at"])
+        for r in rows:
+            meta = r["metadata"] or {}
+            writer.writerow([
+                meta.get("source_url", ""),
+                meta.get("title", ""),
+                meta.get("dia_level", "W0"),
+                r["chunkIndex"],
+                r["content"],
+                meta.get("scraped_at", ""),
+            ])
+        buf.seek(0)
+        return StreamingResponse(
+            iter([buf.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={rack_id}.csv"},
+        )
+
+    def jsonl_stream():
+        for r in rows:
+            meta = r["metadata"] or {}
+            yield json.dumps({
+                "source_url": meta.get("source_url", ""),
+                "title": meta.get("title", ""),
+                "dia_level": meta.get("dia_level", "W0"),
+                "chunk_index": r["chunkIndex"],
+                "content": r["content"],
+                "scraped_at": meta.get("scraped_at", ""),
+            }) + "\n"
+
+    return StreamingResponse(
+        jsonl_stream(),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": f"attachment; filename={rack_id}.jsonl"},
+    )
+
+
+@app.get("/api/cskg")
+def inspect_cskg():
+    """Returns all semantic shard nodes and Cross-Shard Knowledge Graph edges."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            graph = get_full_cskg(cur)
+            conn.commit()
+        return graph
+    finally:
+        conn.close()
+
+
+@app.post("/api/chat/query")
+def query_workspace_chat(payload: ChatQueryRequest):
+    if not payload.query.strip():
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    conn = get_db_connection()
+    try:
+        chunks, gas2_trace = run_gas2_retrieval(
+            conn=conn,
+            query=payload.query.strip(),
+            rack_ids=payload.rack_ids if payload.rack_ids else None,
+            shard_ids=payload.shard_ids if payload.shard_ids else None,
+            top_k=payload.top_k,
+        )
+        answer = synthesize_grounded_answer(
+            payload.query.strip(),
+            chunks,
+            model=payload.model,
+            online=payload.online,
+        )
+        return {
+            "answer": answer,
+            "chunks_used": len(chunks),
+            "gas2_trace": gas2_trace,
+            "sources": [
+                {
+                    "title_or_url": c["title_or_url"],
+                    "source_type": "rack" if c.get("source_url") else "shard",
+                    "score": c["score"],
+                }
+                for c in chunks
+            ],
+        }
     finally:
         conn.close()

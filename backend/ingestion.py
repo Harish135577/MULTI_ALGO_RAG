@@ -11,14 +11,14 @@ embedder = SentenceTransformer("all-MiniLM-L6-v2")
 
 def analyze_and_extract(file_bytes: bytes, filename: str) -> tuple[str, DocumentProfile]:
     """
-    Runs the full DIA -> UCEL pipeline and returns (extracted_text, profile).
+    Runs the full DIA -> UCEL pipeline and returns (sanitized_text, profile).
     """
     profile = analyze_document(file_bytes, filename)
     logger.info(
         f"[DIA] {filename} -> Level={profile.level}, Path={profile.recommended_path}, "
         f"Pages={profile.pages}, Tables={profile.has_tables}, Images={profile.has_images}"
     )
-    text = extract_with_ucel(file_bytes, profile)
+    text = extract_with_ucel(file_bytes, profile).replace("\x00", "")
     return text, profile
 
 
@@ -36,9 +36,10 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
 
 def chunk_text(text: str, chunk_size: int = 500, overlap: int = 80) -> list[str]:
     """
-    Splits text into overlapping word chunks while preserving short 1-page documents.
+    Sanitizes NUL bytes and splits text into overlapping word chunks
+    while preserving short 1-page documents.
     """
-    cleaned = text.strip()
+    cleaned = text.replace("\x00", "").strip()
     if not cleaned:
         return []
 
