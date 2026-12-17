@@ -1,16 +1,17 @@
-import re
-import math
 import hashlib
+import math
+import re
 from collections import Counter
+
 import numpy as np
+
 from ingestion import embedder
 
-# Adaptive AMFS Hyperparameters
-TAU_0 = 0.42          # Warmup baseline similarity threshold
-TAU_MIN = 0.35        # Lower clamp
-TAU_MAX = 0.78        # Upper clamp
-N_WARMUP = 5          # Min docs before adaptive variance kicks in
-LAMBDA_STD = 1.5      # Adaptive sensitivity: mean - lambda * std
+TAU_0 = 0.42
+TAU_MIN = 0.35
+TAU_MAX = 0.78
+N_WARMUP = 5
+LAMBDA_STD = 1.5
 HIGH_CONFIDENCE = 0.72
 MERGE_THRESHOLD = 0.88
 
@@ -18,7 +19,7 @@ STOPWORDS = {
     "the", "and", "for", "that", "with", "this", "from", "are", "was", "were",
     "have", "has", "had", "not", "but", "what", "all", "can", "your", "will",
     "one", "our", "out", "into", "about", "which", "when", "there", "their",
-    "they", "them", "been", "being", "also", "more", "than", "then", "into",
+    "they", "them", "been", "being", "also", "more", "than", "then",
     "document", "page", "file", "pdf", "section", "table", "figure"
 }
 
@@ -38,13 +39,17 @@ def parse_pg_vector(vec_str: str) -> np.ndarray:
     return np.fromstring(cleaned, sep=",", dtype=np.float32)
 
 
+def _keywords(text: str) -> list[str]:
+    keywords = []
+    for word in re.findall(r"[a-zA-Z]{4,}", text):
+        token = word.lower()
+        if token not in STOPWORDS:
+            keywords.append(token)
+    return keywords
+
+
 def build_semantic_fingerprint(filename: str, raw_text: str) -> str:
-    """
-    Head-Salient-Tail Fingerprinting:
-      - Head (200 words): captures title, abstract, headers
-      - Salient Middle (150 words): top sentences by keyword density (beats boilerplate)
-      - Tail (100 words): captures conclusions, totals, summaries
-    """
+    """Combine the title, opening, highest-scoring middle sentences, and ending."""
     clean_name = re.sub(r"[_\-\.]+", " ", filename.rsplit(".", 1)[0])
     words = raw_text.split()
     if len(words) <= 450:
@@ -54,21 +59,20 @@ def build_semantic_fingerprint(filename: str, raw_text: str) -> str:
     tail = " ".join(words[-100:])
     middle_text = " ".join(words[200:-100])
 
-    # Score middle sentences by non-stopword term frequency
-    tokens = [w.lower() for w in re.findall(r"[a-zA-Z]{4,}", middle_text) if w.lower() not in STOPWORDS]
-    freq = Counter(tokens)
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", middle_text) if len(s.split()) >= 5]
-
+    frequencies = Counter(_keywords(middle_text))
     scored = []
-    for sent in sentences:
-        s_tokens = [w.lower() for w in re.findall(r"[a-zA-Z]{4,}", sent) if w.lower() not in STOPWORDS]
-        score = sum(freq[t] for t in s_tokens) / max(1, len(s_tokens))
-        scored.append((score, sent))
+    for sentence in re.split(r"(?<=[.!?])\s+", middle_text):
+        if len(sentence.split()) < 5:
+            continue
+        sentence = sentence.strip()
+        tokens = _keywords(sentence)
+        score = sum(frequencies[token] for token in tokens) / max(1, len(tokens))
+        scored.append((score, sentence))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
+    scored.sort(key=lambda pair: pair[0], reverse=True)
     salient_words = []
-    for _, sent in scored:
-        salient_words.extend(sent.split())
+    for _, sentence in scored:
+        salient_words.extend(sentence.split())
         if len(salient_words) >= 150:
             break
     salient = " ".join(salient_words[:150])
@@ -83,18 +87,18 @@ def generate_shard_centroid_from_text(text: str) -> list[float]:
 
 def infer_topic_label(filename: str, raw_text: str) -> tuple[str, str]:
     clean_name = re.sub(r"[_\-\.]+", " ", filename.rsplit(".", 1)[0]).strip()
-    tokens = [w.lower() for w in re.findall(r"[a-zA-Z]{4,}", raw_text[:3000]) if w.lower() not in STOPWORDS]
+    tokens = _keywords(raw_text[:3000])
     top_words = [w.capitalize() for w, _ in Counter(tokens).most_common(2)]
-    title = clean_name[:40] if len(clean_name) >= 4 else (" ".join(top_words) or "General Knowledge")
+    if len(clean_name) >= 4:
+        title = clean_name[:40]
+    else:
+        title = " ".join(top_words) or "General Knowledge"
     category = top_words[0] if top_words else "Auto-Sharded"
     return title, category
 
 
 def compute_adaptive_threshold(sim_count: int, sim_mean: float, sim_m2: float) -> float:
-    """
-    Clamped Welford Adaptive Threshold:
-      tau_i = tau_0 if n < n_warmup else clip(mu_i - lambda * sigma_i, tau_min, tau_max)
-    """
+    """Use a fixed threshold until enough samples are available to estimate variance."""
     if sim_count < N_WARMUP:
         return TAU_0
     variance = sim_m2 / max(1, sim_count - 1)
@@ -103,8 +107,10 @@ def compute_adaptive_threshold(sim_count: int, sim_mean: float, sim_m2: float) -
     return float(max(TAU_MIN, min(TAU_MAX, raw_tau)))
 
 
-def update_welford(sim_count: int, sim_mean: float, sim_m2: float, new_sim: float) -> tuple[int, float, float]:
-    """O(1) incremental mean and M2 update."""
+def update_welford(
+    sim_count: int, sim_mean: float, sim_m2: float, new_sim: float,
+) -> tuple[int, float, float]:
+    """Update the count, mean, and sum of squared deviations."""
     n = sim_count + 1
     delta = new_sim - sim_mean
     mean = sim_mean + delta / n
@@ -113,7 +119,9 @@ def update_welford(sim_count: int, sim_mean: float, sim_m2: float, new_sim: floa
     return n, float(mean), float(m2)
 
 
-def blend_centroid(existing_centroid_str: str, new_vec: list[float], doc_count: int) -> list[float]:
+def blend_centroid(
+    existing_centroid_str: str, new_vec: list[float], doc_count: int,
+) -> list[float]:
     old_v = parse_pg_vector(existing_centroid_str)
     new_v = np.array(new_vec, dtype=np.float32)
     weight = max(1, doc_count)
@@ -124,16 +132,14 @@ def blend_centroid(existing_centroid_str: str, new_vec: list[float], doc_count: 
     return blended.tolist()
 
 
-def spherical_two_means(vectors: np.ndarray, max_iter: int = 20) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Deterministic Spherical 2-Means on L2-normalized vectors.
-    Initializes with the two most distant points (zero randomness, zero -1 noise orphans).
-    Returns: (labels [0 or 1], centroid_0, centroid_1)
-    """
+def spherical_two_means(
+    vectors: np.ndarray, max_iter: int = 20,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return binary cluster labels and both centroids using spherical two-means."""
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     X = vectors / np.maximum(norms, 1e-12)
 
-    # Deterministic init: pick point farthest from mean, then point farthest from that
+    # Seed from the farthest points to keep shard splits reproducible.
     mean_v = np.mean(X, axis=0)
     mean_v /= max(np.linalg.norm(mean_v), 1e-12)
     idx_a = int(np.argmin(X @ mean_v))
