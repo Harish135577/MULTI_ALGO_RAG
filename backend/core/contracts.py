@@ -56,14 +56,15 @@ class ResultReason(StrEnum):
 
 class ScoreType(StrEnum):
     COSINE_SIMILARITY = "cosine_similarity"
+    BM25 = "bm25"
     HYBRID = "hybrid"
     RERANK = "rerank"
 
 
 class CompatibilityLevel(StrEnum):
     COMPATIBLE = "compatible"
-    WARNING = "warning"
-    INCOMPATIBLE = "incompatible"
+    CONDITIONAL = "conditional"
+    BLOCKED = "blocked"
 
 
 class ErrorCategory(StrEnum):
@@ -149,11 +150,17 @@ class CompatibilityIssue(_Contract):
     stage_id: StageId
     level: CompatibilityLevel
     message: str
+    required_adapter: str | None = None
 
 
 class CompatibilityReport(_Contract):
     level: CompatibilityLevel = CompatibilityLevel.COMPATIBLE
     issues: tuple[CompatibilityIssue, ...] = ()
+    required_adapters: tuple[str, ...] = ()
+
+    @property
+    def status(self) -> str:
+        return self.level.name
 
 
 class TraceEvent(StageRecord):
@@ -177,6 +184,7 @@ class StageToggleConfig(_Contract):
     retrieval: bool = True
     reranking: bool = True
     synthesis: bool = True
+    selected_algorithms: dict[StageId, tuple[str, ...]] = Field(default_factory=dict)
 
     @property
     def bitmask(self) -> int:

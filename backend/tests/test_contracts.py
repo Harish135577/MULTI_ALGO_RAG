@@ -1,5 +1,6 @@
 import ast
 import hashlib
+import sys
 from pathlib import Path
 from typing import List
 from unittest.mock import Mock
@@ -7,7 +8,9 @@ from unittest.mock import Mock
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from backend.core.contracts import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.contracts import (
     AnswerObject,
     AuthorizationBoundaryError,
     ContractViolationError,
@@ -187,8 +190,16 @@ def test_all_toggle_bitmasks():
     for mask in range(32):
         flags = StageToggleConfig.from_bitmask(mask)
         assert flags.bitmask == mask
+        assert flags.selected_algorithms == {}
         for bit, stage in enumerate(StageId):
             assert getattr(flags, stage.value) == bool(mask & (1 << bit))
     for invalid in (-1, 32, True, 2.0, "1"):
         with pytest.raises(ContractViolationError):
             StageToggleConfig.from_bitmask(invalid)
+
+
+def test_algorithm_selection_round_trip():
+    config = StageToggleConfig(selected_algorithms={StageId.RETRIEVAL: ("bm25",)})
+    assert config.bitmask == 31
+    assert StageToggleConfig.model_validate_json(config.model_dump_json()) == config
+    assert StageToggleConfig().selected_algorithms == {}
