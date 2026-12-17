@@ -1,6 +1,4 @@
-'use client';
-
-import React from 'react';
+import { Activity } from "lucide-react";
 
 export interface Stage1Shard {
   shard_id: string;
@@ -33,84 +31,39 @@ interface Gas2TraceBadgeProps {
   trace?: Gas2Trace | null;
 }
 
+const modes: Record<string, string> = {
+  GAS2_THREE_STAGE: "Global auto-routing",
+  MOUNTED_SHARDS: "Mounted shards",
+  SCRAPING_RACKS: "Web racks",
+  MOUNTED_SHARDS_AND_RACKS: "Shards and web racks",
+};
+
 export default function Gas2TraceBadge({ trace }: Gas2TraceBadgeProps) {
-  if (!trace) {
-    return null;
-  }
-
-  const modeLabels: Record<string, string> = {
-    GAS2_THREE_STAGE: 'GAS² 3-STAGE AUTO-ROUTE',
-    MOUNTED_SHARDS: 'LOCKED SHARD ISOLATION',
-    SCRAPING_RACKS: 'SCRAPING RACK SEARCH',
-    MOUNTED_SHARDS_AND_RACKS: 'HYBRID SHARD + RACK',
-  };
-
-  const label = modeLabels[trace.mode] || trace.mode;
-  const stage1 = trace.stage1_routed_shards || [];
-  const stage2 = trace.stage2_graph_neighbors || [];
-
+  if (!trace?.mode) return null;
   return (
-    <div className="mt-3 rounded-xl border border-[#0266e8]/20 bg-white/65 backdrop-blur-md px-3 py-2 font-mono text-[11px] text-[#335075] shadow-sm">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="rounded-md bg-[#0266e8]/12 px-2 py-0.5 font-semibold text-[#0245a3] border border-[#0266e8]/25">
-          {label}
-        </span>
-
-        {trace.mode === 'GAS2_THREE_STAGE' && (
-          <>
-            <span className="text-[#335075]">
-              Searched{' '}
-              <span className="font-bold text-[#0b1f3a]">
-                {trace.shards_searched ?? 0}/{trace.total_shards ?? 0}
-              </span>{' '}
-              shards
-            </span>
-            <span className="rounded-md bg-emerald-600/12 px-2 py-0.5 font-semibold text-emerald-800 border border-emerald-600/25">
-              {trace.search_space_reduction_pct ?? 0}% Space Skipped
-            </span>
-          </>
-        )}
-
-        {trace.mode === 'MOUNTED_SHARDS' && (
-          <span className="text-[#335075]">
-            Strict isolation:{' '}
-            <span className="font-bold text-[#0b1f3a]">
-              {trace.shards_searched ?? trace.mounted_shard_ids?.length ?? 1}
-            </span>{' '}
-            mounted shard(s)
-          </span>
-        )}
-      </div>
-
-      {trace.mode === 'GAS2_THREE_STAGE' && (stage1.length > 0 || stage2.length > 0) && (
-        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#335075]">
-          {stage1.length > 0 && (
-            <div>
-              <span className="font-semibold text-[#516d91]">Stage 1: </span>
-              {stage1.map((s, idx) => (
-                <span key={s.shard_id} className="font-semibold text-[#0b1f3a]">
-                  {s.title} ({Math.round(s.similarity * 100)}%)
-                  {idx < stage1.length - 1 ? ', ' : ''}
-                </span>
-              ))}
-            </div>
-          )}
-
-          <div>
-            <span className="font-semibold text-[#516d91]">Stage 2 (1-Hop CSKG): </span>
-            {stage2.length > 0 ? (
-              stage2.map((n, idx) => (
-                <span key={n.shard_id} className="font-semibold text-[#0353c2]">
-                  {n.title} [{n.relation_type}]
-                  {idx < stage2.length - 1 ? ', ' : ''}
-                </span>
-              ))
-            ) : (
-              <span className="text-[#516d91]">None needed</span>
-            )}
+    <details className="text-sm text-secondary">
+      <summary className="cursor-pointer py-1.5 text-xs font-medium hover:text-foreground">
+        <Activity className="mx-1 inline" size={14} /> GAS² trace
+      </summary>
+      <div className="my-1 space-y-2 rounded-lg border border-border bg-surface-muted p-3 wrap-anywhere">
+        <p className="font-medium text-foreground">{modes[trace.mode] ?? trace.mode}</p>
+        {trace.mode === "GAS2_THREE_STAGE" && (
+          <div className="flex flex-wrap gap-3 font-mono text-xs">
+            {trace.shards_searched != null && trace.total_shards != null &&
+              <span>{trace.shards_searched}/{trace.total_shards} shards searched</span>}
+            {trace.search_space_reduction_pct != null &&
+              <span>{trace.search_space_reduction_pct}% search space reduction</span>}
           </div>
-        </div>
-      )}
-    </div>
+        )}
+        {trace.mounted_shard_ids?.length ? <p>Shard IDs · <code>{trace.mounted_shard_ids.join(", ")}</code></p> : null}
+        {trace.mounted_rack_ids?.length ? <p>Rack IDs · <code>{trace.mounted_rack_ids.join(", ")}</code></p> : null}
+        {trace.stage1_routed_shards?.map((shard) => (
+          <p key={shard.shard_id}>Routed to {shard.title} · similarity <code>{shard.similarity}</code></p>
+        ))}
+        {trace.stage2_graph_neighbors?.map((neighbor) => (
+          <p key={neighbor.shard_id}>Graph neighbor · {neighbor.title} · {neighbor.relation_type} · weight <code>{neighbor.weight}</code></p>
+        ))}
+      </div>
+    </details>
   );
 }
