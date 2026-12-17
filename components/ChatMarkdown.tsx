@@ -1,147 +1,104 @@
-'use client';
+import type { ReactNode } from "react";
+import { CopyButton } from "./workspace/CopyButton";
 
-import React from 'react';
-
-interface ChatMarkdownProps {
-  content: string;
-}
-
-function renderInline(text: string): React.ReactNode[] {
-  // Matches **bold**, `inline code`, or [1] style RAG citations
-  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|\[\d+\])/g;
-  const parts = text.split(tokenRegex);
-
-  return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return (
-        <strong key={idx} className="font-bold text-[#071830]">
-          {part.slice(2, -2)}
-        </strong>
-      );
+function inline(text: string) {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[\d+\])/g).map((part, index) => {
+    if (index % 2 === 0) return part;
+    if (part.startsWith("**")) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith("`")) {
+      return <code key={index} className="rounded bg-surface-muted px-1 py-0.5 font-mono text-[0.9em]">{part.slice(1, -1)}</code>;
     }
-
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return (
-        <code
-          key={idx}
-          className="rounded bg-[#0353c2]/10 px-1.5 py-0.5 font-mono text-[12px] font-medium text-[#0245a3] border border-[#0353c2]/20"
-        >
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-
-    if (/^\[\d+\]$/.test(part)) {
-      return (
-        <span
-          key={idx}
-          className="mx-0.5 inline-flex items-center rounded bg-[#0266e8]/12 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#024db0] border border-[#0266e8]/25"
-        >
-          {part}
-        </span>
-      );
-    }
-
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
+    return <span key={index} className="font-medium text-accent">{part}</span>;
   });
 }
 
-function renderTextBlock(block: string, blockKey: number) {
-  const lines = block.split('\n');
-
-  return (
-    <div key={blockKey} className="space-y-1.5">
-      {lines.map((rawLine, lineIdx) => {
-        const line = rawLine.trim();
-        if (!line) {
-          return <div key={lineIdx} className="h-1.5" />;
-        }
-
-        // Headings: #, ##, ###
-        const headingMatch = line.match(/^(#{1,3})\s+(.*)$/);
-        if (headingMatch) {
-          return (
-            <h4 key={lineIdx} className="pt-1 text-sm font-bold text-[#0245a3]">
-              {renderInline(headingMatch[2])}
-            </h4>
-          );
-        }
-
-        // Unordered list items: * item, - item, or + item
-        const bulletMatch = line.match(/^[\*\-\+]\s+(.*)$/);
-        if (bulletMatch) {
-          return (
-            <div key={lineIdx} className="flex items-start gap-2 pl-2">
-              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#0266e8]" />
-              <span className="leading-relaxed text-[#0b1f3a]">
-                {renderInline(bulletMatch[1])}
-              </span>
-            </div>
-          );
-        }
-
-        // Numbered list items: 1. item
-        const numMatch = line.match(/^(\d+\.)\s+(.*)$/);
-        if (numMatch) {
-          return (
-            <div key={lineIdx} className="flex items-start gap-2 pl-2">
-              <span className="shrink-0 font-mono text-xs font-semibold text-[#0266e8] mt-0.5">
-                {numMatch[1]}
-              </span>
-              <span className="leading-relaxed text-[#0b1f3a]">
-                {renderInline(numMatch[2])}
-              </span>
-            </div>
-          );
-        }
-
-        return (
-          <p key={lineIdx} className="leading-relaxed text-[#0b1f3a]">
-            {renderInline(line)}
-          </p>
-        );
-      })}
-    </div>
-  );
+function cells(line: string) {
+  return line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
 }
 
-export default function ChatMarkdown({ content }: ChatMarkdownProps) {
-  // Split fenced code blocks ```lang ... ``` from normal text
-  const segments = content.split(/(```[\s\S]*?```)/g);
+function blocks(text: string) {
+  const lines = text.split("\n");
+  const output: ReactNode[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const key = index;
+    const line = lines[index++].trim();
+    if (!line) continue;
+    const heading = line.match(/^#{1,6}\s+(.+)/);
+    if (heading) {
+      output.push(<h3 key={key} className="pt-2 text-lg font-semibold tracking-tight">{inline(heading[1])}</h3>);
+      continue;
+    }
+    if (line.includes("|") && lines[index]?.includes("|") &&
+        cells(lines[index]).every((cell) => /^:?-{3,}:?$/.test(cell))) {
+      index++;
+      const rows = [];
+      while (lines[index]?.includes("|")) rows.push(cells(lines[index++]));
+      output.push(
+        <div key={key} className="overflow-x-auto rounded-lg border border-border">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-surface-muted">
+              <tr>{cells(line).map((value, i) => <th key={i} scope="col" className="px-3 py-2">{inline(value)}</th>)}</tr>
+            </thead>
+            <tbody>
+              {rows.map((row, i) => (
+                <tr key={i} className="border-t border-border">
+                  {row.map((value, j) => <td key={j} className="px-3 py-2 align-top">{inline(value)}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+    if (line.startsWith(">")) {
+      const quote = [line.slice(1).trim()];
+      while (lines[index]?.trim().startsWith(">")) quote.push(lines[index++].trim().slice(1).trim());
+      output.push(
+        <blockquote key={key} className="border-l-2 border-accent pl-4 whitespace-pre-wrap text-secondary">
+          {inline(quote.join("\n"))}
+        </blockquote>
+      );
+      continue;
+    }
+    const ordered = /^\d+\.\s+/.test(line);
+    const marker = ordered ? /^\d+\.\s+/ : /^[-*+]\s+/;
+    if (marker.test(line)) {
+      const items = [line.replace(marker, "")];
+      while (index < lines.length && marker.test(lines[index].trim())) {
+        items.push(lines[index++].trim().replace(marker, ""));
+      }
+      const entries = items.map((value, i) => <li key={i}>{inline(value)}</li>);
+      output.push(ordered
+        ? <ol key={key} start={parseInt(line, 10)} className="list-decimal space-y-1 pl-6">{entries}</ol>
+        : <ul key={key} className="list-disc space-y-1 pl-6 marker:text-muted">{entries}</ul>);
+      continue;
+    }
+    output.push(<p key={key}>{inline(line)}</p>);
+  }
+  return output;
+}
 
+export default function ChatMarkdown({ content }: { content: string }) {
+  const sections = content.replaceAll("\r\n", "\n").split(/(```[\s\S]*?```)/g);
   return (
-    <div className="space-y-3 text-sm">
-      {segments.map((segment, index) => {
-        if (segment.startsWith('```') && segment.endsWith('```')) {
-          const inner = segment.slice(3, -3);
-          const firstNewline = inner.indexOf('\n');
-          const language =
-            firstNewline !== -1 ? inner.slice(0, firstNewline).trim() : 'code';
-          const codeBody =
-            firstNewline !== -1 ? inner.slice(firstNewline + 1).trimEnd() : inner.trim();
-
-          return (
-            <div
-              key={index}
-              className="overflow-hidden rounded-xl border border-[#0b1f3a]/15 bg-[#0b1f3a] shadow-sm"
-            >
-              <div className="flex items-center justify-between border-b border-white/10 bg-[#071529] px-3 py-1.5">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-[#a7cafa]">
-                  {language || 'code'}
-                </span>
-              </div>
-              <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-[#e8f3ff]">
-                <code>{codeBody}</code>
-              </pre>
+    <div className="min-w-0 space-y-3 text-[15px] leading-7 wrap-anywhere text-foreground sm:text-base">
+      {sections.map((section, index) => {
+        if (index % 2 === 0) return blocks(section);
+        const body = section.slice(3, -3);
+        const start = body.indexOf("\n");
+        const language = start < 0 ? "" : body.slice(0, start).trim();
+        const code = body.slice(start + 1).replace(/\n$/, "");
+        return (
+          <div key={index} className="overflow-hidden rounded-xl border border-border bg-surface">
+            <div className="flex items-center justify-between bg-surface-muted px-3 py-1 text-xs text-secondary">
+              <span>{language || "Code"}</span>
+              <CopyButton text={code} label="Copy code" />
             </div>
-          );
-        }
-
-        if (!segment.trim()) {
-          return null;
-        }
-
-        return renderTextBlock(segment, index);
+            <pre className="overflow-x-auto p-4 font-mono text-sm leading-6"><code>{code}</code></pre>
+          </div>
+        );
       })}
     </div>
   );
