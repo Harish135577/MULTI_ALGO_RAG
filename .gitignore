@@ -18,3 +18,14 @@ out/
 # macOS
 .DS_Store
 .env
+
+# Safety additions
+.env
+.env.*
+.DS_Store
+backend/venv/
+backend/__pycache__/
+**/__pycache__/
+*.pyc
+node_modules/
+.next/
