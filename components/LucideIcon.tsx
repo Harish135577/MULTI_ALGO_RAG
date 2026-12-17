@@ -1,8 +1,9 @@
-import { icons } from 'lucide-react';
+import { icons, type LucideProps } from "lucide-react";
 
-export const LucideIcon = ({ name, ...props }: { name: string; [key: string]: any }) => {
-  const IconComponent = (icons as any)[name];
-  if (!IconComponent) return null;
-  return <IconComponent {...props} />;
-};
+export function LucideIcon({ name, ...props }: LucideProps & { name: string }) {
+  if (!Object.hasOwn(icons, name)) return null;
+  const Icon = icons[name as keyof typeof icons];
+  return <Icon {...props} />;
+}
+
 export default LucideIcon;
