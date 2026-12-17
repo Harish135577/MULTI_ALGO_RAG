@@ -8,7 +8,12 @@ export interface Rack {
   maxFileSizeMb: number;
   outputFormat: string;
   status: string;
-  pagesIndexed?: number;
+  pagesIndexed?: number | null;
+  dataUsedMb?: number | null;
+  usedBytes?: number | null;
+  lastCrawledAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface MountedSource {

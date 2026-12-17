@@ -6,7 +6,7 @@ import PipelineCanvas from "@/components/PipelineCanvas";
 import { ChatComposer } from "@/components/workspace/ChatComposer";
 import { ChatEmptyState } from "@/components/workspace/ChatEmptyState";
 import { ChatMessageList } from "@/components/workspace/ChatMessageList";
-import { LegacyScrapingModals } from "@/components/workspace/LegacyScrapingModals";
+import { ScrapingLibraryModal } from "@/components/workspace/scraping/ScrapingLibraryModal";
 import { SourceChipBar } from "@/components/workspace/SourceChipBar";
 import { WorkspaceHeader } from "@/components/workspace/WorkspaceHeader";
 import { WorkspaceSidebar } from "@/components/workspace/WorkspaceSidebar";
@@ -25,6 +25,7 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
   const { sources, mode, library, shardIds, rackIds, remove } = useSources(initialShards, scrapingOnly);
 
   function openLibrary() {
+    library.actions.setNotice("");
     library.refresh();
     setPanel("library");
   }
@@ -80,7 +81,9 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
           </div>
         </div>
       </div>
-      <LegacyScrapingModals open={panel === "library"} onClose={() => setPanel(null)} library={library} />
+      {panel === "library" && (
+        <ScrapingLibraryModal onClose={() => setPanel(null)} library={library} />
+      )}
       {panel === "pipeline" && <PipelineCanvas onClose={() => setPanel(null)} />}
     </div>
   );

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useRackActions } from "./scraping/useRackActions";
 import { API_BASE } from "@/lib/api";
 import type { Mode, MountedSource, Rack } from "./types";
 
@@ -41,7 +42,7 @@ export function useSources(initialShards: string[], scrapingOnly: boolean) {
         return current.filter((id) => items.some((rack) => rack.id === id));
       });
     }).catch(() => {
-      if (!signal.aborted) setError("Could not load web racks. Reopen the library to retry.");
+      if (!signal.aborted) setError("Could not load web racks. Check your connection and retry.");
     }).finally(() => {
       if (!signal.aborted) setLoading(false);
     });
@@ -54,16 +55,25 @@ export function useSources(initialShards: string[], scrapingOnly: boolean) {
     setRevision((value) => value + 1);
   }
 
-  function toggleRack(id: string) {
-    setSelection((current) => {
-      const ids = current ?? [];
-      return ids.includes(id) ? ids.filter((key) => key !== id) : [...ids, id];
-    });
+  const actions = useRackActions(refresh, (updated) => {
+    setRacks((items) => items.map((item) => item.id === updated.id ? updated : item));
+  });
+
+  function discardRack(id: string) {
+    setRacks((items) => items.filter((item) => item.id !== id));
+    setSelection((ids) => (ids ?? []).filter((key) => key !== id));
+  }
+
+  function addRack(rack: Rack) {
+    setRacks((items) => [rack, ...items]);
   }
 
   function remove(source: MountedSource) {
-    if (source.kind === "rack") toggleRack(source.id);
-    else setShardIds((ids) => ids.filter((id) => id !== source.id));
+    if (source.kind === "rack") {
+      setSelection((ids) => (ids ?? []).filter((id) => id !== source.id));
+    } else {
+      setShardIds((ids) => ids.filter((id) => id !== source.id));
+    }
   }
 
   const rackIds = selection ?? [];
@@ -82,6 +92,9 @@ export function useSources(initialShards: string[], scrapingOnly: boolean) {
 
   return {
     shardIds, rackIds, sources, mode, remove,
-    library: { racks, setRacks, rackIds, setSelection, toggleRack, loading, error, refresh },
+    library: {
+      racks, rackIds, loading, error, refresh, actions, addRack, discardRack,
+      apply: (ids: string[]) => setSelection(ids),
+    },
   };
 }
