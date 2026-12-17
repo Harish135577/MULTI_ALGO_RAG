@@ -2,6 +2,7 @@ import os
 from dotenv import load_dotenv
 load_dotenv(dotenv_path="../.env")
 
+import asyncio
 import csv
 import io
 import json
@@ -19,6 +20,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from analyzer import QuarantineError
+from core.adapters import build_default_gas2_orchestrator
+from core.contracts import CompatibilityLevel, ErrorCategory, PipelineState
+from core.orchestrator import RunStatus
 from crawler import crawl_rack
 from cskg import (
     ensure_cskg_tables,
@@ -122,6 +126,11 @@ class ChatQueryRequest(BaseModel):
     model: str = "llama3-8b"
     online: bool = False
     top_k: int = 5
+
+
+class ChatEndpointRequest(ChatQueryRequest):
+    include_pase_meta: bool = False
+
 
 @app.get("/api/health")
 def health_check():
@@ -873,7 +882,11 @@ def inspect_cskg():
         conn.close()
 
 
-@app.post("/api/chat/query")
+def _use_pase_orchestrator() -> bool:
+    value = os.getenv("USE_PASE_ORCHESTRATOR", "false")
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def query_workspace_chat(payload: ChatQueryRequest):
     if not payload.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
@@ -908,3 +921,25 @@ def query_workspace_chat(payload: ChatQueryRequest):
         }
     finally:
         conn.close()
+
+
+@app.post("/api/chat/query", name="query_workspace_chat")
+async def query_workspace_chat_endpoint(payload: ChatEndpointRequest):
+    if not payload.query.strip():
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    if not _use_pase_orchestrator():
+        return await asyncio.to_thread(query_workspace_chat, payload)
+
+    state = PipelineState.from_chat_request(payload.model_dump(exclude={"include_pase_meta"}))
+    pipeline = build_default_gas2_orchestrator(get_db_connection)
+    run = await pipeline.run(state)
+    if run.completion_status == RunStatus.FAILED:
+        if run.state.compatibility.level == CompatibilityLevel.BLOCKED:
+            raise HTTPException(status_code=400, detail="Invalid pipeline configuration.")
+        for error in run.state.errors:
+            if error.category == ErrorCategory.AUTHORIZATION:
+                raise HTTPException(status_code=400, detail="Invalid source selection.")
+        raise HTTPException(status_code=500, detail="Chat query failed.")
+
+    return run.state.to_api_response(include_pase_meta=payload.include_pase_meta)

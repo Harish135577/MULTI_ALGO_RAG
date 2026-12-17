@@ -1,4 +1,5 @@
 from typing import Dict, List, Optional, Tuple
+
 from cskg import get_one_hop_neighbors
 from llm_engine import generate_offline_answer
 from sfe import compute_query_fingerprint
@@ -14,10 +15,7 @@ def stage1_route_shards(
     top_shards: int = 2,
     min_similarity: float = 0.20,
 ) -> Tuple[List[Dict], int]:
-    """
-    Stage 1 (Shard Routing):
-    Maps the query fingerprint directly to the top relevant semantic shard(s).
-    """
+    """Return the best matching shards and the total active shard count."""
     cur.execute(
         '''
         SELECT COUNT(*) AS total
@@ -50,7 +48,8 @@ def stage1_route_shards(
     selected = []
     for row in rows:
         sim = round(float(row["similarity"]), 4)
-        if sim >= min_similarity or len(selected) == 0:
+        # Keep the nearest shard even when none meet the threshold.
+        if sim >= min_similarity or not selected:
             selected.append({
                 "shard_id": row["id"],
                 "title": row["title"],
@@ -68,15 +67,7 @@ def run_gas2_retrieval(
     shard_ids: Optional[List[str]] = None,
     top_k: int = 5,
 ) -> Tuple[List[Dict], Dict]:
-    """
-    GAS²-RAG Retrieval Engine:
-      - If specific `shard_ids` and/or `rack_ids` are mounted by the user,
-        strictly restricts search to those mounted sources.
-      - If nothing is manually locked, executes full 3-stage GAS²-RAG:
-          Stage 1: Shard Routing (Query Fingerprint -> Top Shards)
-          Stage 2: CSKG Graph Traversal (Maximum Cross-Shard Jump = 1)
-          Stage 3: Targeted Local Hybrid Search inside selected shards only
-    """
+    """Search mounted sources or route the query to matching shards and their neighbors."""
     query_vec = compute_query_fingerprint(query)
     q_vec_str = _vec_to_pg(query_vec)
 
@@ -91,72 +82,26 @@ def run_gas2_retrieval(
         "search_space_reduction_pct": 0.0,
     }
 
+    title = "s.title"
+    join = 'LEFT JOIN knowledge_shards s ON s.id = c."shardId"'
+    predicate = 'c."shardId" = ANY(%s)'
+
     with conn.cursor() as cur:
         if shard_ids and rack_ids:
             trace["mode"] = "MOUNTED_SHARDS_AND_RACKS"
-            sql = """
-                SELECT
-                    c.id,
-                    c.content,
-                    c.metadata,
-                    c."rackId",
-                    c."shardId",
-                    s.title AS shard_title,
-                    (1 - (c.embedding <=> %s::vector)) AS dense_score,
-                    COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0) AS lex_score
-                FROM document_chunks c
-                LEFT JOIN knowledge_shards s ON s.id = c."shardId"
-                WHERE c."shardId" = ANY(%s) OR c."rackId" = ANY(%s)
-                ORDER BY (0.75 * (1 - (c.embedding <=> %s::vector)) + 0.25 * COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0)) DESC
-                LIMIT %s;
-            """
-            cur.execute(sql, (q_vec_str, query, shard_ids, rack_ids, q_vec_str, query, top_k))
-            rows = cur.fetchall()
-
+            predicate = 'c."shardId" = ANY(%s) OR c."rackId" = ANY(%s)'
+            filters = (shard_ids, rack_ids)
         elif shard_ids:
             trace["mode"] = "MOUNTED_SHARDS"
             trace["shards_searched"] = len(shard_ids)
-            sql = """
-                SELECT
-                    c.id,
-                    c.content,
-                    c.metadata,
-                    c."rackId",
-                    c."shardId",
-                    s.title AS shard_title,
-                    (1 - (c.embedding <=> %s::vector)) AS dense_score,
-                    COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0) AS lex_score
-                FROM document_chunks c
-                LEFT JOIN knowledge_shards s ON s.id = c."shardId"
-                WHERE c."shardId" = ANY(%s)
-                ORDER BY (0.75 * (1 - (c.embedding <=> %s::vector)) + 0.25 * COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0)) DESC
-                LIMIT %s;
-            """
-            cur.execute(sql, (q_vec_str, query, shard_ids, q_vec_str, query, top_k))
-            rows = cur.fetchall()
-
+            filters = (shard_ids,)
         elif rack_ids:
             trace["mode"] = "SCRAPING_RACKS"
-            sql = """
-                SELECT
-                    c.id,
-                    c.content,
-                    c.metadata,
-                    c."rackId",
-                    c."shardId",
-                    NULL AS shard_title,
-                    (1 - (c.embedding <=> %s::vector)) AS dense_score,
-                    COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0) AS lex_score
-                FROM document_chunks c
-                WHERE c."rackId" = ANY(%s)
-                ORDER BY (0.75 * (1 - (c.embedding <=> %s::vector)) + 0.25 * COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0)) DESC
-                LIMIT %s;
-            """
-            cur.execute(sql, (q_vec_str, query, rack_ids, q_vec_str, query, top_k))
-            rows = cur.fetchall()
-
+            title = "NULL"
+            join = ""
+            predicate = 'c."rackId" = ANY(%s)'
+            filters = (rack_ids,)
         else:
-            # Unmounted global query: Full GAS²-RAG 3-Stage Cascading Retrieval
             primary_shards, total_shards = stage1_route_shards(cur, q_vec_str, top_shards=2)
             primary_ids = [s["shard_id"] for s in primary_shards]
 
@@ -173,27 +118,34 @@ def run_gas2_retrieval(
                 saved = max(0, total_shards - len(target_shard_ids))
                 trace["search_space_reduction_pct"] = round((saved / total_shards) * 100.0, 1)
 
-            if target_shard_ids:
-                sql = """
-                    SELECT
-                        c.id,
-                        c.content,
-                        c.metadata,
-                        c."rackId",
-                        c."shardId",
-                        s.title AS shard_title,
-                        (1 - (c.embedding <=> %s::vector)) AS dense_score,
-                        COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0) AS lex_score
-                    FROM document_chunks c
-                    LEFT JOIN knowledge_shards s ON s.id = c."shardId"
-                    WHERE c."shardId" = ANY(%s)
-                    ORDER BY (0.75 * (1 - (c.embedding <=> %s::vector)) + 0.25 * COALESCE(ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)), 0.0)) DESC
-                    LIMIT %s;
-                """
-                cur.execute(sql, (q_vec_str, query, target_shard_ids, q_vec_str, query, top_k))
-                rows = cur.fetchall()
-            else:
-                rows = []
+            filters = (target_shard_ids,) if target_shard_ids else ()
+
+        rows = []
+        if filters:
+            # Only fixed SQL fragments are interpolated. All inputs are bound parameters.
+            sql = f"""
+                SELECT
+                    c.id,
+                    c.content,
+                    c.metadata,
+                    c."rackId",
+                    c."shardId",
+                    {title} AS shard_title,
+                    (1 - (c.embedding <=> %s::vector)) AS dense_score,
+                    COALESCE(ts_rank(to_tsvector('english', c.content),
+                                     plainto_tsquery('english', %s)), 0.0) AS lex_score
+                FROM document_chunks c
+                {join}
+                WHERE {predicate}
+                ORDER BY (
+                    0.75 * (1 - (c.embedding <=> %s::vector))
+                    + 0.25 * COALESCE(ts_rank(to_tsvector('english', c.content),
+                                              plainto_tsquery('english', %s)), 0.0)
+                ) DESC
+                LIMIT %s;
+            """
+            cur.execute(sql, (q_vec_str, query, *filters, q_vec_str, query, top_k))
+            rows = cur.fetchall()
 
     results = []
     for r in rows:
@@ -227,7 +179,7 @@ def retrieve_relevant_chunks(
     shard_ids: Optional[List[str]] = None,
     top_k: int = 5,
 ) -> List[Dict]:
-    """Backward-compatible helper returning only the retrieved chunks."""
+    """Return retrieved chunks without the routing trace."""
     chunks, _ = run_gas2_retrieval(
         conn=conn,
         query=query,
@@ -244,5 +196,5 @@ def synthesize_grounded_answer(
     model: str = "llama3-8b",
     online: bool = False,
 ) -> str:
-    """Generates a grounded answer using local Ollama (offline mode)."""
+    """Generate an offline answer regardless of the legacy online flag."""
     return generate_offline_answer(query=query, chunks=chunks, selected_model=model)
