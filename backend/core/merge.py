@@ -1,0 +1,63 @@
+"""Rank fusion and evidence selection for the retrieval pipeline."""
+
+from collections.abc import Sequence
+
+from core.contracts import Evidence
+
+
+def _identity(item: Evidence) -> tuple[str, str] | str:
+    if item.document_id is not None and item.chunk_id is not None:
+        return item.document_id, item.chunk_id
+    # Legacy evidence IDs are request-local UUIDs, even for identical passages.
+    return item.provenance_hash
+
+
+def fuse_evidence_lists(
+    evidence_groups: Sequence[Sequence[Evidence]],
+    *,
+    rrf_k: int = 60,
+    top_k: int | None = None,
+) -> tuple[Evidence, ...]:
+    """Fuse ranked lists with one vote per source list and first-seen tie breaking."""
+    if rrf_k < 0:
+        raise ValueError("rrf_k must be nonnegative")
+    if top_k is not None and top_k < 0:
+        raise ValueError("top_k must be nonnegative")
+
+    representatives = {}
+    scores = {}
+    for group in evidence_groups:
+        seen = set()
+        for rank, item in enumerate(group, start=1):
+            key = _identity(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            representatives.setdefault(key, item)
+            scores[key] = scores.get(key, 0.0) + 1 / (rrf_k + rank)
+
+    ranked = sorted(scores, key=scores.__getitem__, reverse=True)
+    results = []
+    for key in ranked[:top_k]:
+        item = representatives[key]
+        fields = item.model_dump()
+        fields["calibrated_score"] = scores[key]
+        fields["transformation_history"] = (*item.transformation_history, "rrf")
+        results.append(Evidence.model_validate(fields))
+    return tuple(results)
+
+
+def guard_evidence_selection(
+    candidates: Sequence[Evidence], proposed_ids: Sequence[str], *, min_keep: int = 1
+) -> tuple[str, ...]:
+    """Preserve optimizer order and fall back to retrieval order on total loss."""
+    if min_keep < 1:
+        raise ValueError("min_keep must be positive")
+    available = dict.fromkeys(item.evidence_id for item in candidates)
+    selected = []
+    for key in dict.fromkeys(proposed_ids):
+        if key in available:
+            selected.append(key)
+    if selected:
+        return tuple(selected)
+    return tuple(available)[:min_keep]

@@ -110,10 +110,18 @@ class Evidence(_Contract):
     title_or_url: str
     dia_level: str
     score: float
+    calibrated_score: float | None = None
+    transformation_history: tuple[str, ...] = ()
+    document_id: str | None = None
+    chunk_id: str | None = None
     score_type: ScoreType = ScoreType.COSINE_SIMILARITY
     rack_id: str | None = None
     shard_id: str | None = None
     provenance_hash: str = ""
+
+    @property
+    def original_score(self) -> float:
+        return self.score
 
     @model_validator(mode="after")
     def _verify_provenance(self) -> Self:
@@ -329,7 +337,7 @@ class PipelineState(_Contract):
             sources.append({
                 "title_or_url": item.title_or_url,
                 "source_type": "rack" if item.source_url else "shard",
-                "score": item.score,
+                "score": item.calibrated_score if item.calibrated_score is not None else item.original_score,
             })
         response = {
             "answer": self.answer.text if self.answer else "",
