@@ -1,3 +1,4 @@
+import type { PipelineConfig, StageId } from "@/components/pipeline/stages";
 import type { Gas2Trace } from "@/components/Gas2TraceBadge";
 
 export interface Rack {
@@ -31,15 +32,36 @@ export interface ChatRequest {
   top_k: 5;
 }
 
+export interface SubmittedRequest extends ChatRequest {
+  pipeline_config: PipelineConfig;
+  include_pase_meta: true;
+}
+
+export interface PaseMeta extends Partial<PipelineConfig> {
+  request_id: string;
+  state_version: number;
+  schema_version: string;
+  config_hash?: string;
+  trace: {
+    stage_id: StageId;
+    outcome: "committed" | "bypassed" | "degraded" | "failed" | "pending";
+    reason: string | null;
+    fallback_used?: boolean;
+    fallback_reason?: string | null;
+    model_used?: string | null;
+  }[];
+}
+
 export interface ChatResponse {
   answer: string;
   chunks_used: number;
   sources: { title_or_url: string; source_type: string; score: number }[];
   gas2_trace: Gas2Trace | null;
+  pase_meta?: PaseMeta;
 }
 
 export interface Turn {
-  request: ChatRequest;
+  request: SubmittedRequest;
   response?: ChatResponse;
   error?: string;
   cancelled?: boolean;

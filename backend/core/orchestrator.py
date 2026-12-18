@@ -9,7 +9,9 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from core.compatibility import AlgorithmDescriptor, _DEFAULT_SELECTIONS, evaluate_compatibility
+from core.compatibility import (
+    AlgorithmDescriptor, _DEFAULT_SELECTIONS, configured_toggles, evaluate_compatibility,
+)
 from core.contracts import (
     AnswerObject,
     AuthorizationBoundaryError,
@@ -148,8 +150,12 @@ class PipelineOrchestrator:
             self.timeouts.update(stage_timeouts)
 
     async def run(self, state: PipelineState) -> PipelineRun:
-        report = evaluate_compatibility(state.toggles, self.registry)
         snapshot = state.model_dump()
+        toggles = state.toggles
+        if state.pipeline_config is not None:
+            toggles = configured_toggles(state.pipeline_config)
+            snapshot["toggles"] = toggles
+        report = evaluate_compatibility(toggles, self.registry)
         snapshot["compatibility"] = report
         if report.level == CompatibilityLevel.BLOCKED:
             errors = list(state.errors)

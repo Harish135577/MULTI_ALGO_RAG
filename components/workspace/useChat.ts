@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "@/lib/api";
-import type { ChatRequest, ChatResponse, Turn } from "./types";
+import type { PipelineConfig } from "@/components/pipeline/stages";
+import type { ChatRequest, ChatResponse, SubmittedRequest, Turn } from "./types";
 
-export function useChat() {
+export function useChat(pipelineConfig: PipelineConfig) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [sending, setSending] = useState(false);
   const active = useRef<AbortController | null>(null);
@@ -27,7 +28,15 @@ export function useChat() {
     ));
   }
 
-  async function send(request: ChatRequest, retryIndex?: number) {
+  function send(request: ChatRequest) {
+    return submit(structuredClone({ ...request, pipeline_config: pipelineConfig, include_pase_meta: true }));
+  }
+
+  function retry(index: number) {
+    return submit(turns[index].request, index);
+  }
+
+  async function submit(request: SubmittedRequest, retryIndex?: number) {
     if (active.current || !request.query.trim()) return;
     const controller = new AbortController();
     active.current = controller;
@@ -50,12 +59,18 @@ export function useChat() {
         signal: controller.signal,
       });
       if (!response.ok) {
-        const data = await response.json().catch(() => null);
-        finish({ error: typeof data?.detail === "string" ? data.detail : "The request failed." });
+        const data: unknown = await response.json().catch(() => null);
+        const detail = data && typeof data === "object" && "detail" in data ? data.detail : null;
+        finish({ error: typeof detail === "string" ? detail : "The request failed." });
         return;
       }
       const data: ChatResponse = await response.json();
-      if (typeof data.answer !== "string" || !data.answer.trim()) {
+      const synthesisOff = (request.pipeline_config.stage_mask & 16) === 0;
+      const evidenceOnly = synthesisOff && (data.sources?.length > 0 || data.pase_meta?.trace.some(
+        (event) => event.reason === "no_results" ||
+          (event.stage_id === "synthesis" && event.outcome === "bypassed")
+      ));
+      if (typeof data.answer !== "string" || (!data.answer.trim() && !evidenceOnly)) {
         finish({ error: "The server returned an empty answer." });
         return;
       }
@@ -70,5 +85,5 @@ export function useChat() {
     }
   }
 
-  return { turns, sending, send, reset, cancel };
+  return { turns, sending, send, retry, reset, cancel };
 }

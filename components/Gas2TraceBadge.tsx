@@ -1,4 +1,7 @@
-import { Activity } from "lucide-react";
+import { Activity, TriangleAlert } from "lucide-react";
+import { Badge } from "@/components/ui";
+import { presets, stages } from "./pipeline/stages";
+import type { PaseMeta } from "./workspace/types";
 
 export interface Stage1Shard {
   shard_id: string;
@@ -17,7 +20,10 @@ export interface Stage2Neighbor {
 }
 
 export interface Gas2Trace {
-  mode: string;
+  mode?: string;
+  fusion_method?: string;
+  dense_candidates?: number;
+  lexical_candidates?: number;
   mounted_shard_ids?: string[];
   mounted_rack_ids?: string[];
   stage1_routed_shards?: Stage1Shard[];
@@ -29,6 +35,7 @@ export interface Gas2Trace {
 
 interface Gas2TraceBadgeProps {
   trace?: Gas2Trace | null;
+  meta?: PaseMeta;
 }
 
 const modes: Record<string, string> = {
@@ -38,32 +45,71 @@ const modes: Record<string, string> = {
   MOUNTED_SHARDS_AND_RACKS: "Shards and web racks",
 };
 
-export default function Gas2TraceBadge({ trace }: Gas2TraceBadgeProps) {
-  if (!trace?.mode) return null;
+export default function Gas2TraceBadge({ trace, meta }: Gas2TraceBadgeProps) {
+  if (!trace?.mode && !meta) return null;
+  const synthesis = meta?.trace.find((event) => event.stage_id === "synthesis");
   return (
-    <details className="text-sm text-secondary">
-      <summary className="cursor-pointer py-1.5 text-xs font-medium hover:text-foreground">
-        <Activity className="mx-1 inline" size={14} /> GAS² trace
-      </summary>
-      <div className="my-1 space-y-2 rounded-lg border border-border bg-surface-muted p-3 wrap-anywhere">
-        <p className="font-medium text-foreground">{modes[trace.mode] ?? trace.mode}</p>
-        {trace.mode === "GAS2_THREE_STAGE" && (
-          <div className="flex flex-wrap gap-3 font-mono text-xs">
-            {trace.shards_searched != null && trace.total_shards != null &&
-              <span>{trace.shards_searched}/{trace.total_shards} shards searched</span>}
-            {trace.search_space_reduction_pct != null &&
-              <span>{trace.search_space_reduction_pct}% search space reduction</span>}
-          </div>
-        )}
-        {trace.mounted_shard_ids?.length ? <p>Shard IDs · <code>{trace.mounted_shard_ids.join(", ")}</code></p> : null}
-        {trace.mounted_rack_ids?.length ? <p>Rack IDs · <code>{trace.mounted_rack_ids.join(", ")}</code></p> : null}
-        {trace.stage1_routed_shards?.map((shard) => (
-          <p key={shard.shard_id}>Routed to {shard.title} · similarity <code>{shard.similarity}</code></p>
-        ))}
-        {trace.stage2_graph_neighbors?.map((neighbor) => (
-          <p key={neighbor.shard_id}>Graph neighbor · {neighbor.title} · {neighbor.relation_type} · weight <code>{neighbor.weight}</code></p>
-        ))}
-      </div>
-    </details>
+    <div className="text-sm text-secondary">
+      {synthesis?.fallback_used && (
+        <p role="status" className="my-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+          <TriangleAlert size={15} className="shrink-0" />
+          <span>
+            {synthesis.model_used ? `Ollama used the fallback model ${synthesis.model_used}.` :
+              "Ollama fallback. The response contains retrieved snippets only."}
+            {synthesis.fallback_reason && ` Reason: ${synthesis.fallback_reason.replaceAll("_", " ")}.`}
+          </span>
+        </p>
+      )}
+      <details>
+        <summary className="cursor-pointer py-1.5 text-xs font-medium hover:text-foreground">
+          <Activity className="mx-1 inline" size={14} /> {meta ? "Pipeline trace" : "GAS² trace"}
+          {meta?.config_hash && (
+            <span className="ml-2 inline-flex items-center gap-2">
+              <Badge variant="accent">{meta.preset ? presets[meta.preset].label : "Custom"}</Badge>
+              <code title={meta.config_hash}>{meta.config_hash.slice(0, 8)}</code>
+            </span>
+          )}
+        </summary>
+        <div className="my-1 space-y-2 rounded-lg border border-border bg-surface-muted p-3 text-xs wrap-anywhere">
+          {meta && (
+            <ol className="space-y-1.5">
+              {meta.trace.map((event) => (
+                <li key={event.stage_id} className="flex justify-between gap-2">
+                  <span>{stages.find((item) => item.id === event.stage_id)?.name ?? event.stage_id}</span>
+                  <span className={event.outcome === "degraded" ? "text-amber-700" : "text-secondary"}>
+                    {event.outcome === "bypassed" ? "Skipped" : event.reason === "no_results" ? "No results" :
+                      event.outcome === "committed" ? "Executed" : event.outcome}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          )}
+          {synthesis?.model_used && <p>Model · {synthesis.model_used}</p>}
+          {trace?.fusion_method && (
+            <p>Fusion · {trace.fusion_method.toUpperCase()}
+              {trace.dense_candidates != null && ` · Dense ${trace.dense_candidates}`}
+              {trace.lexical_candidates != null && ` · Lexical ${trace.lexical_candidates}`}
+            </p>
+          )}
+          {trace?.mode && <p>{modes[trace.mode] ?? trace.mode}</p>}
+          {trace?.mode === "GAS2_THREE_STAGE" && (
+            <div className="flex flex-wrap gap-3 font-mono text-xs">
+              {trace.shards_searched != null && trace.total_shards != null &&
+                <span>{trace.shards_searched}/{trace.total_shards} shards searched</span>}
+              {trace.search_space_reduction_pct != null &&
+                <span>{trace.search_space_reduction_pct}% search space reduction</span>}
+            </div>
+          )}
+          {trace?.mounted_shard_ids?.length ? <p>Shard IDs · <code>{trace.mounted_shard_ids.join(", ")}</code></p> : null}
+          {trace?.mounted_rack_ids?.length ? <p>Rack IDs · <code>{trace.mounted_rack_ids.join(", ")}</code></p> : null}
+          {trace?.stage1_routed_shards?.map((shard) => (
+            <p key={shard.shard_id}>Routed to {shard.title} · similarity <code>{shard.similarity}</code></p>
+          ))}
+          {trace?.stage2_graph_neighbors?.map((neighbor) => (
+            <p key={neighbor.shard_id}>Graph neighbor · {neighbor.title} · {neighbor.relation_type} · weight <code>{neighbor.weight}</code></p>
+          ))}
+        </div>
+      </details>
+    </div>
   );
 }

@@ -60,11 +60,16 @@ export function ChatMessageList({ turns, sending, onRetry }: ListProps) {
             <div className="min-w-0 flex-1">
               {response ? (
                 <>
-                  <ChatMarkdown content={response.answer} />
+                  {response.answer.trim() ? <ChatMarkdown content={response.answer} /> : (
+                    <p className="text-sm text-secondary">
+                      {response.sources.length ? "Sources only. Synthesis is off." :
+                        request.pipeline_config.stage_mask & 4 ? "No matching sources found." : "Retrieval and synthesis are off."}
+                    </p>
+                  )}
                   <div className="mt-4 border-t border-border pt-2">
                     <Sources response={response} />
-                    <Gas2TraceBadge trace={response.gas2_trace} />
-                    <CopyButton text={response.answer} label="Copy answer" />
+                    <Gas2TraceBadge trace={response.gas2_trace} meta={response.pase_meta} />
+                    {response.answer.trim() && <CopyButton text={response.answer} label="Copy answer" />}
                   </div>
                 </>
               ) : error || cancelled ? (

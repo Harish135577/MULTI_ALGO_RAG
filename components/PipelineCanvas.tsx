@@ -1,18 +1,31 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, Workflow, X } from "lucide-react";
+import { Workflow, X } from "lucide-react";
 import { Badge, Button } from "@/components/ui";
 import { StageInspector } from "./pipeline/StageInspector";
 import { StageRail } from "./pipeline/StageRail";
-import { defaults, enabled, modified, presets, stages, type Preset, type Stage } from "./pipeline/stages";
+import {
+  customConfig, defaults, presetConfig, presetIds, presets, stages, type PipelineConfig, type StageId,
+} from "./pipeline/stages";
 
-export default function PipelineCanvas({ onClose }: { onClose: () => void }) {
+interface CanvasProps {
+  applied: PipelineConfig;
+  onApply: (config: PipelineConfig) => void;
+  onClose: () => void;
+}
+
+export default function PipelineCanvas({ applied, onApply, onClose }: CanvasProps) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [preset, setPreset] = useState<Preset>("Modular");
-  const [selections, setSelections] = useState(defaults);
-  const [stage, setStage] = useState<Stage>(stages[0]);
-  const manual = stages.some((item) => enabled(item, preset) && modified(item, selections[item.id]));
+  const [draft, setDraft] = useState(applied);
+  const [current, setCurrent] = useState<StageId>("query");
+  const stage = stages.find((item) => item.id === current) ?? stages[0];
+  const dirty = draft.preset !== applied.preset || draft.stage_mask !== applied.stage_mask;
+
+  function toggleStage() {
+    const mask = draft.stage_mask ^ stage.bit;
+    setDraft(mask === applied.stage_mask ? applied : customConfig(mask));
+  }
 
   useEffect(() => {
     const element = dialog.current;
@@ -25,15 +38,9 @@ export default function PipelineCanvas({ onClose }: { onClose: () => void }) {
     };
   }, []);
 
-  function restore() {
-    setPreset("Modular");
-    setSelections(defaults);
-    setStage(stages[0]);
-  }
-
   return (
     <dialog ref={dialog} role="dialog" aria-modal="true" aria-labelledby="pipeline-title"
-      aria-describedby="pipeline-preview" onCancel={(event) => {
+      aria-describedby="pipeline-status" onCancel={(event) => {
         event.preventDefault();
         onClose();
       }}
@@ -49,45 +56,35 @@ export default function PipelineCanvas({ onClose }: { onClose: () => void }) {
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-2 sm:gap-4">
             <div role="group" aria-label="Preset" className="flex rounded-lg bg-surface-muted p-1">
-              {presets.map((name) => (
-                <button key={name} type="button" aria-pressed={name === preset}
+              {presetIds.map((name) => (
+                <button key={name} type="button" aria-pressed={name === draft.preset}
                   className="rounded-md px-1.5 py-2 text-xs font-medium text-secondary hover:text-foreground aria-pressed:bg-surface-elevated aria-pressed:text-accent aria-pressed:shadow-sm sm:px-4 sm:text-sm"
-                  onClick={() => {
-                    setPreset(name);
-                    if (!enabled(stage, name)) setStage(stages[2]);
-                  }}>
-                  {name}
+                  onClick={() => setDraft(presetConfig(name))}>
+                  {presets[name].label}
                 </button>
               ))}
             </div>
-            <div aria-live="polite" className="flex flex-wrap items-center gap-2">
-              <Badge variant={manual ? "warning" : "accent"}>{manual ? "Manual override active" : "Preset active"}</Badge>
-              {manual && <span className="text-xs text-secondary">Selections differ from {preset} defaults.</span>}
+            <div aria-live="polite" className="flex flex-wrap items-center gap-2 text-xs text-secondary">
+              <Badge variant={dirty ? "warning" : "accent"}>{dirty ? "Unsaved changes" : "Applied"}</Badge>
+              Active · {applied.preset ? presets[applied.preset].label : "Custom"}
             </div>
           </div>
+          <p id="pipeline-status" className="mt-2 text-xs text-secondary">
+            {draft.preset === "agentic" ? "Routing and evidence checks with one synthesis pass. No agent loop." :
+              !(draft.stage_mask & 4) ? "Retrieval is off. No sources will be fetched." :
+              !(draft.stage_mask & 2) ? "Separate routing is off. Global retrieval can still route internally." :
+              "Applied settings are used for new questions in this tab."}
+          </p>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto lg:grid lg:grid-cols-[320px_minmax(0,1fr)] lg:grid-rows-1 lg:overflow-hidden">
-          <StageRail preset={preset} selections={selections} current={stage} onSelect={setStage} />
-          <StageInspector key={stage.id} stage={stage} preset={preset} selection={selections[stage.id]}
-            onChange={(items) => setSelections({ ...selections, [stage.id]: items })} />
+        <div className="min-h-0 flex-1 overflow-y-auto lg:grid lg:grid-cols-[320px_minmax(0,1fr)]">
+          <StageRail mask={draft.stage_mask} current={stage.id} onSelect={setCurrent} />
+          <StageInspector stage={stage} enabled={Boolean(draft.stage_mask & stage.bit)} onToggle={toggleStage} />
         </div>
-        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border px-3 py-3 sm:px-6 sm:py-4">
-          <div className="space-y-1.5 text-xs text-secondary">
-            <div className="flex items-center gap-1">
-              <span className="mr-1">Selected per stage</span>
-              {stages.map((item, index) => (
-                <span key={item.id} className="flex items-center gap-1" title={item.name}>
-                  {index > 0 && <ChevronRight size={12} aria-hidden="true" />}
-                  <span className="sr-only">{item.name}: </span>
-                  <strong className="text-foreground">{enabled(item, preset) ? selections[item.id].length : "Off"}</strong>
-                </span>
-              ))}
-            </div>
-            <p id="pipeline-preview">Preview only. Changes reset on close and don’t affect chat.</p>
-          </div>
+        <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-3 py-3 sm:px-6">
+          <Button variant="ghost" size="sm" onClick={() => setDraft(defaults)}>Restore defaults</Button>
           <div className="ml-auto flex gap-2">
-            <Button variant="ghost" size="sm" onClick={restore}>Restore defaults</Button>
-            <Button size="sm" className="min-w-20" onClick={onClose}>Done</Button>
+            <Button variant="outline" size="sm" onClick={onClose}>Cancel</Button>
+            <Button size="sm" className="min-w-20" onClick={() => onApply(draft)}>Apply</Button>
           </div>
         </footer>
       </div>
