@@ -5,7 +5,6 @@ from collections import Counter
 
 import numpy as np
 
-from ingestion import embedder
 
 TAU_0 = 0.42
 TAU_MIN = 0.35
@@ -81,6 +80,8 @@ def build_semantic_fingerprint(filename: str, raw_text: str) -> str:
 
 
 def generate_shard_centroid_from_text(text: str) -> list[float]:
+    from ingestion import embedder
+
     vec = embedder.encode([text], normalize_embeddings=True)[0]
     return vec.tolist()
 
@@ -119,17 +120,52 @@ def update_welford(
     return n, float(mean), float(m2)
 
 
-def blend_centroid(
-    existing_centroid_str: str, new_vec: list[float], doc_count: int,
-) -> list[float]:
-    old_v = parse_pg_vector(existing_centroid_str)
-    new_v = np.array(new_vec, dtype=np.float32)
-    weight = max(1, doc_count)
-    blended = (old_v * weight + new_v) / (weight + 1)
-    norm = np.linalg.norm(blended)
-    if norm > 0:
-        blended = blended / norm
-    return blended.tolist()
+def add_to_resultant(resultant, vector) -> np.ndarray:
+    return np.asarray(resultant, dtype=np.float64) + vector
+
+
+def remove_from_resultant(resultant, vector) -> np.ndarray:
+    return np.asarray(resultant, dtype=np.float64) - vector
+
+
+def normalize_resultant(resultant) -> np.ndarray:
+    vector = np.asarray(resultant, dtype=np.float64)
+    norm = np.linalg.norm(vector)
+    if norm == 0:
+        return np.zeros_like(vector)
+    return vector / norm
+
+
+def canonical_document_vector(fingerprint) -> np.ndarray:
+    vector = normalize_resultant(fingerprint)
+    if vector.shape != (384,) or not np.isfinite(vector).all() or not vector.any():
+        raise ValueError("Expected a nonzero finite 384-dimensional fingerprint")
+    return vector
+
+
+def compute_resultant_cohesion(resultant, count: int) -> float:
+    return float(np.linalg.norm(resultant) / count) if count else 0.0
+
+
+def compute_welford_from_similarities(similarities) -> tuple[int, float, float]:
+    stats = (0, 0.0, 0.0)
+    for similarity in similarities:
+        stats = update_welford(*stats, float(similarity))
+    return stats
+
+
+def select_best_candidate_shard(candidates):
+    best = None
+    best_score = -math.inf
+    for shard in candidates:
+        score = float(shard["similarity"])
+        threshold = compute_adaptive_threshold(
+            shard["simCount"], shard["simMean"], shard["simM2"]
+        )
+        if score >= threshold and score > best_score:
+            best = shard
+            best_score = score
+    return best
 
 
 def spherical_two_means(

@@ -30,24 +30,20 @@ from cskg import (
     update_cskg_edges_for_shard,
     get_full_cskg,
 )
-from evolution import maybe_split_shard
+from evolution import maybe_split_shard, reconcile_shard, record_addition
 from ingestion import analyze_and_extract, chunk_text, generate_embeddings
 from retrieval import run_gas2_retrieval, synthesize_grounded_answer
 from router import (
     HIGH_CONFIDENCE,
     MERGE_THRESHOLD,
     compute_file_hash,
-    format_storage_size,
     parse_pg_vector,
-    build_semantic_fingerprint,
+    canonical_document_vector,
     generate_shard_centroid_from_text,
     infer_topic_label,
-    compute_adaptive_threshold,
-    update_welford,
-    blend_centroid,
-    spherical_two_means,
+    select_best_candidate_shard,
 )
-from sfe import compute_semantic_fingerprint, extract_entities
+from sfe import compute_semantic_fingerprint
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -168,11 +164,11 @@ def create_shard(payload: ShardCreate):
             cur.execute(
                 '''
                 INSERT INTO knowledge_shards
-                (id, title, category, "docCount", "storageSize", "syncStatus", "isEncrypted", centroid, "createdAt", "updatedAt")
-                VALUES (%s, %s, %s, 0, '0 MB', 'Synced', %s, %s::vector, %s, %s)
+                (id, title, category, "docCount", "storageSize", "syncStatus", "isEncrypted", centroid, "resultant", "createdAt", "updatedAt")
+                VALUES (%s, %s, %s, 0, '0 MB', 'Synced', %s, %s::vector, %s::vector, %s, %s)
                 RETURNING id, title, category, "docCount", "storageSize", "syncStatus", "isEncrypted", "createdAt", "updatedAt";
                 ''',
-                (shard_id, payload.title, payload.category, payload.isEncrypted, centroid_str, now, now)
+                (shard_id, payload.title, payload.category, payload.isEncrypted, centroid_str, vec_to_pg(np.zeros(384)), now, now)
             )
             new_shard = cur.fetchone()
             conn.commit()
@@ -205,6 +201,8 @@ def update_shard(shard_id: str, payload: ShardUpdate):
                 (new_title, new_encrypted, now, shard_id)
             )
             updated = cur.fetchone()
+            if not existing["docCount"] and new_title != existing["title"]:
+                reconcile_shard(cur, shard_id, now)
             conn.commit()
         return updated
     finally:
@@ -300,19 +298,20 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
         if not chunks:
             raise HTTPException(status_code=400, detail="No readable text found in file.")
 
+        fingerprint = compute_semantic_fingerprint(filename, file_ext, raw_text)
+        doc_vector = canonical_document_vector(fingerprint["vector"])
         embeddings = generate_embeddings(chunks)
         doc_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
 
-        # 3. Store Document, Chunks, Telemetry & CSKG Links
         with conn.cursor() as cur:
             cur.execute(
                 '''
                 INSERT INTO documents
-                (id, "shardId", filename, "fileType", "fileSize", "contentHash", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
-                VALUES (%s, %s, %s, %s, %s, %s, 1.0, 'MANUAL', %s, 'SYNCED', %s);
+                (id, "shardId", filename, "fileType", "fileSize", "contentHash", "docVector", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
+                VALUES (%s, %s, %s, %s, %s, %s, %s::vector, 1.0, 'MANUAL', %s, 'SYNCED', %s);
                 ''',
-                (doc_id, shard_id, filename, file_ext, file_size, content_hash, profile.level, now)
+                (doc_id, shard_id, filename, file_ext, file_size, content_hash, vec_to_pg(doc_vector), profile.level, now)
             )
 
             chunk_rows = [
@@ -326,20 +325,10 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
                 template="(%s, %s, %s, %s, %s, %s::vector, %s)"
             )
 
-            cur.execute('SELECT COALESCE(SUM("fileSize"), 0) AS total_bytes FROM documents WHERE "shardId" = %s;', (shard_id,))
-            total_bytes = cur.fetchone()["total_bytes"]
-
-            cur.execute(
-                '''
-                UPDATE knowledge_shards
-                SET "docCount" = "docCount" + 1, "storageSize" = %s, "syncStatus" = 'Synced', "updatedAt" = %s
-                WHERE id = %s;
-                ''',
-                (format_storage_size(total_bytes), now, shard_id)
-            )
+            record_addition(cur, shard_id, doc_vector, now)
             log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, 0.0, len(chunks))
 
-            manual_entities = extract_entities(raw_text)
+            manual_entities = fingerprint["entities"]
             register_shard_entities(cur, shard_id, manual_entities)
             cskg_edges = update_cskg_edges_for_shard(cur, shard_id)
             conn.commit()
@@ -356,6 +345,15 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
         }
     finally:
         conn.close()
+
+
+def repair_legacy_shards(cur, now):
+    cur.execute(
+        '''SELECT id FROM knowledge_shards WHERE "isEncrypted" = false
+           AND ("resultant" IS NULL OR centroid IS NULL)'''
+    )
+    for shard in cur.fetchall():
+        reconcile_shard(cur, shard["id"], now)
 
 
 @app.post("/api/ingest/auto-upload")
@@ -416,82 +414,55 @@ async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create
                     results.append({"filename": filename, "action": "FAILED", "error": "No readable text.", "confidence": 0.0, "chunks_stored": 0})
                     continue
 
-                # 3. GAS²-RAG 4-Part Semantic Fingerprinting & Adaptive Welford Routing
                 t_route = time.perf_counter()
                 fp_result = compute_semantic_fingerprint(filename, file_ext, raw_text)
-                fingerprint_vec = fp_result["vector"]
+                fingerprint_vec = canonical_document_vector(fp_result["vector"])
                 fp_pg = vec_to_pg(fingerprint_vec)
 
-                cur.execute('SELECT id, title, category FROM knowledge_shards WHERE centroid IS NULL;')
-                for ns in cur.fetchall():
-                    c_vec = generate_shard_centroid_from_text(f"{ns['title']} - {ns['category']}")
-                    cur.execute('UPDATE knowledge_shards SET centroid = %s::vector WHERE id = %s;', (vec_to_pg(c_vec), ns["id"]))
+                repair_legacy_shards(cur, now)
 
                 cur.execute(
                     '''
-                    SELECT id, title, category, "docCount", "simCount", "simMean", "simM2", centroid::text AS centroid_text,
+                    SELECT id, title, "simCount", "simMean", "simM2",
                            1 - (centroid <=> %s::vector) AS similarity
                     FROM knowledge_shards
                     WHERE "isEncrypted" = false AND centroid IS NOT NULL
-                    ORDER BY centroid <=> %s::vector ASC
-                    LIMIT 1;
+                      AND vector_norm(centroid) > 0
+                    ORDER BY centroid <=> %s::vector ASC, id
+                    LIMIT 5;
                     ''',
                     (fp_pg, fp_pg)
                 )
-                best_match = cur.fetchone()
+                candidates = cur.fetchall()
+                best_match = select_best_candidate_shard(candidates)
                 route_ms = (time.perf_counter() - t_route) * 1000.0
 
-                created_new = False
-                adaptive_tau = (
-                    compute_adaptive_threshold(best_match["simCount"] or 0, best_match["simMean"] or 0.0, best_match["simM2"] or 0.0)
-                    if best_match else 0.42
-                )
-
-                if best_match and float(best_match["similarity"]) >= adaptive_tau:
+                if best_match:
                     target_shard_id = best_match["id"]
                     target_shard_title = best_match["title"]
                     confidence = round(float(best_match["similarity"]), 4)
                     routing_status = "AUTO_ROUTED" if confidence >= HIGH_CONFIDENCE else "NEEDS_REVIEW"
 
-                    new_n, new_mean, new_m2 = update_welford(
-                        best_match["simCount"] or 0, best_match["simMean"] or 0.0, best_match["simM2"] or 0.0, confidence
-                    )
-                    if confidence >= HIGH_CONFIDENCE:
-                        updated_centroid = blend_centroid(best_match["centroid_text"], fingerprint_vec, best_match["docCount"])
-                        cur.execute(
-                            '''
-                            UPDATE knowledge_shards
-                            SET centroid = %s::vector, "simCount" = %s, "simMean" = %s, "simM2" = %s
-                            WHERE id = %s;
-                            ''',
-                            (vec_to_pg(updated_centroid), new_n, new_mean, new_m2, target_shard_id)
-                        )
-                    else:
-                        cur.execute(
-                            'UPDATE knowledge_shards SET "simCount" = %s, "simMean" = %s, "simM2" = %s WHERE id = %s;',
-                            (new_n, new_mean, new_m2, target_shard_id)
-                        )
                 elif auto_create_shards:
                     new_title, new_category = infer_topic_label(filename, raw_text)
                     target_shard_id = str(uuid.uuid4())
                     target_shard_title = new_title
                     confidence = 1.0
                     routing_status = "AUTO_CREATED_SHARD"
-                    created_new = True
 
                     cur.execute(
                         '''
                         INSERT INTO knowledge_shards
-                        (id, title, category, "docCount", "storageSize", "syncStatus", "isEncrypted", centroid, "simCount", "simMean", "simM2", "createdAt", "updatedAt")
-                        VALUES (%s, %s, %s, 0, '0 MB', 'Synced', false, %s::vector, 1, 1.0, 0.0, %s, %s);
+                        (id, title, category, "docCount", "storageSize", "syncStatus", "isEncrypted", centroid, "resultant", "simCount", "simMean", "simM2", "createdAt", "updatedAt")
+                        VALUES (%s, %s, %s, 0, '0 MB', 'Synced', false, %s::vector, %s::vector, 0, 0.0, 0.0, %s, %s);
                         ''',
-                        (target_shard_id, new_title, new_category, fp_pg, now, now)
+                        (target_shard_id, new_title, new_category, fp_pg, vec_to_pg(np.zeros(384)), now, now)
                     )
                 else:
                     results.append({
                         "filename": filename,
                         "action": "UNASSIGNED_LOW_CONFIDENCE",
-                        "confidence": round(float(best_match["similarity"]), 4) if best_match else 0.0,
+                        "confidence": round(float(candidates[0]["similarity"]), 4) if candidates else 0.0,
                         "chunks_stored": 0
                     })
                     continue
@@ -501,10 +472,10 @@ async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create
                 cur.execute(
                     '''
                     INSERT INTO documents
-                    (id, "shardId", filename, "fileType", "fileSize", "contentHash", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'SYNCED', %s);
+                    (id, "shardId", filename, "fileType", "fileSize", "contentHash", "docVector", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s, 'SYNCED', %s);
                     ''',
-                    (doc_id, target_shard_id, filename, file_ext, file_size, content_hash, confidence, routing_status, profile.level, now)
+                    (doc_id, target_shard_id, filename, file_ext, file_size, content_hash, fp_pg, confidence, routing_status, profile.level, now)
                 )
 
                 chunk_rows = [
@@ -518,30 +489,29 @@ async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create
                     template="(%s, %s, %s, %s, %s, %s::vector, %s)"
                 )
 
-                cur.execute('SELECT COALESCE(SUM("fileSize"), 0) AS total_bytes FROM documents WHERE "shardId" = %s;', (target_shard_id,))
-                total_bytes = cur.fetchone()["total_bytes"]
-
-                cur.execute(
-                    '''
-                    UPDATE knowledge_shards
-                    SET "docCount" = "docCount" + 1, "storageSize" = %s, "syncStatus" = 'Synced', "updatedAt" = %s
-                    WHERE id = %s;
-                    ''',
-                    (format_storage_size(total_bytes), now, target_shard_id)
-                )
+                record_addition(cur, target_shard_id, fingerprint_vec, now)
                 log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, route_ms, len(chunks))
 
-                # 4. Self-Evolving Shard Split & CSKG Edge Update
                 split_info = maybe_split_shard(cur, target_shard_id, now)
+                other_shard_id = None
+                if split_info:
+                    child_id = split_info["new_shard_id"]
+                    cur.execute('SELECT "shardId" FROM documents WHERE id = %s', (doc_id,))
+                    if cur.fetchone()["shardId"] == child_id:
+                        other_shard_id = target_shard_id
+                        target_shard_id = child_id
+                        target_shard_title = split_info["new_shard_title"]
+                    else:
+                        other_shard_id = child_id
                 register_shard_entities(cur, target_shard_id, fp_result["entities"])
                 cskg_edges = update_cskg_edges_for_shard(cur, target_shard_id)
-                if split_info and split_info.get("new_shard_id"):
-                    update_cskg_edges_for_shard(cur, split_info["new_shard_id"])
+                if other_shard_id:
+                    update_cskg_edges_for_shard(cur, other_shard_id)
                 conn.commit()
 
                 results.append({
                     "filename": filename,
-                    "action": "AUTO_CREATED_SHARD" if created_new else routing_status,
+                    "action": routing_status,
                     "dia_level": profile.level,
                     "shard_id": target_shard_id,
                     "shard_title": target_shard_title,
@@ -568,6 +538,7 @@ def rebalance_shards():
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            repair_legacy_shards(cur, now)
             cur.execute(
                 '''
                 SELECT id, title, "docCount", centroid::text AS c_text
@@ -591,16 +562,19 @@ def rebalance_shards():
                     if sim >= MERGE_THRESHOLD:
                         keep_id = shards[i]["id"]
                         drop_id = shards[j]["id"]
+                        # Preserve both documents when the shards share a dedup key.
+                        cur.execute(
+                            '''UPDATE documents d SET "contentHash" = NULL
+                               WHERE d."shardId" = %s AND EXISTS (
+                                   SELECT 1 FROM documents k WHERE k."shardId" = %s
+                                   AND k."contentHash" = d."contentHash"
+                               )''',
+                            (drop_id, keep_id),
+                        )
                         cur.execute('UPDATE documents SET "shardId" = %s WHERE "shardId" = %s;', (keep_id, drop_id))
                         cur.execute('UPDATE document_chunks SET "shardId" = %s WHERE "shardId" = %s;', (keep_id, drop_id))
                         cur.execute("DELETE FROM knowledge_shards WHERE id = %s;", (drop_id,))
-                        cur.execute('SELECT COUNT(*) AS cnt, COALESCE(SUM("fileSize"), 0) AS tb FROM documents WHERE "shardId" = %s;', (keep_id,))
-                        st = cur.fetchone()
-                        size_str = "0 MB" if st["tb"] == 0 else format_storage_size(st["tb"])
-                        cur.execute(
-                            'UPDATE knowledge_shards SET "docCount" = %s, "storageSize" = %s, "updatedAt" = %s WHERE id = %s;',
-                            (st["cnt"], size_str, now, keep_id)
-                        )
+                        vi = reconcile_shard(cur, keep_id, now)
                         removed.add(drop_id)
                         merged_pairs.append({"kept": shards[i]["title"], "merged": shards[j]["title"], "similarity": round(sim, 4)})
             conn.commit()
@@ -646,14 +620,7 @@ def delete_document(document_id: str):
                 raise HTTPException(status_code=404, detail="Document not found.")
 
             shard_id = deleted["shardId"]
-            cur.execute('SELECT COUNT(*) AS cnt, COALESCE(SUM("fileSize"), 0) AS total_bytes FROM documents WHERE "shardId" = %s;', (shard_id,))
-            stats = cur.fetchone()
-            size_str = "0 MB" if stats["total_bytes"] == 0 else format_storage_size(stats["total_bytes"])
-
-            cur.execute(
-                'UPDATE knowledge_shards SET "docCount" = %s, "storageSize" = %s, "updatedAt" = %s WHERE id = %s;',
-                (stats["cnt"], size_str, now, shard_id)
-            )
+            reconcile_shard(cur, shard_id, now)
             conn.commit()
         return {"status": "deleted", "document_id": document_id, "shard_id": shard_id}
     finally:
@@ -688,10 +655,10 @@ def copy_document(document_id: str, payload: DocumentCopyRequest):
             cur.execute(
                 '''
                 INSERT INTO documents
-                (id, "shardId", filename, "fileType", "fileSize", "contentHash", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
-                VALUES (%s, %s, %s, %s, %s, NULL, 1.0, 'COPIED', %s, 'SYNCED', %s);
+                (id, "shardId", filename, "fileType", "fileSize", "contentHash", "docVector", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
+                VALUES (%s, %s, %s, %s, %s, NULL, %s::vector, 1.0, 'COPIED', %s, 'SYNCED', %s);
                 ''',
-                (new_doc_id, target_shard_id, new_filename, src_doc["fileType"], src_doc["fileSize"], src_doc.get("diaLevel", "L0"), now)
+                (new_doc_id, target_shard_id, new_filename, src_doc["fileType"], src_doc["fileSize"], src_doc["docVector"], src_doc.get("diaLevel", "L0"), now)
             )
 
             cur.execute(
@@ -711,14 +678,8 @@ def copy_document(document_id: str, payload: DocumentCopyRequest):
                     template="(%s, %s, %s, %s, %s, %s::vector, %s)"
                 )
 
-            cur.execute('SELECT COUNT(*) AS cnt, COALESCE(SUM("fileSize"), 0) AS total_bytes FROM documents WHERE "shardId" = %s;', (target_shard_id,))
-            stats = cur.fetchone()
-            size_str = "0 MB" if stats["total_bytes"] == 0 else format_storage_size(stats["total_bytes"])
-
-            cur.execute(
-                'UPDATE knowledge_shards SET "docCount" = %s, "storageSize" = %s, "updatedAt" = %s WHERE id = %s;',
-                (stats["cnt"], size_str, now, target_shard_id)
-            )
+            vector = parse_pg_vector(src_doc["docVector"]) if src_doc["docVector"] else None
+            record_addition(cur, target_shard_id, vector, now)
             conn.commit()
 
         return {"status": "copied", "new_document_id": new_doc_id, "target_shard_id": target_shard_id, "filename": new_filename, "chunks_copied": len(src_chunks)}
