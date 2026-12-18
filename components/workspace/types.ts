@@ -42,6 +42,15 @@ export interface PaseMeta extends Partial<PipelineConfig> {
   state_version: number;
   schema_version: string;
   config_hash?: string;
+  routing_bypassed?: boolean;
+  retrieval_mode?: "dense_vector" | "lexical_fts" | "gas2_retrieval";
+  dense_candidates?: number;
+  lexical_candidates?: number;
+  citation_grounding?: {
+    citations_found: number;
+    citations_verified: number;
+    unverified_citations: string[];
+  };
   trace: {
     stage_id: StageId;
     outcome: "committed" | "bypassed" | "degraded" | "failed" | "pending";

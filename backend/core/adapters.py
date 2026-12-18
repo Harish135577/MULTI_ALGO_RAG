@@ -1,6 +1,7 @@
 """Async adapters for the synchronous GAS² backend."""
 
 import asyncio
+import re
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from threading import Lock
@@ -9,6 +10,7 @@ from typing import Any
 from core.contracts import (
     AnswerObject,
     AuthorizationBoundaryError,
+    CitationGrounding,
     CompletionStatus,
     Evidence,
     Gas2Trace,
@@ -17,7 +19,7 @@ from core.contracts import (
     StageId,
     StageOutcome,
 )
-from core.merge import guard_evidence_selection
+from core.merge import deduplicate, guard_evidence_selection, mmr
 from core.orchestrator import (
     EmptyResult,
     PipelineOrchestrator,
@@ -71,7 +73,7 @@ def _connection(factory, *, retain=False):
     return closing(factory())
 
 
-def _route(conn_factory, query: str) -> tuple[Gas2Trace, tuple[float, ...]]:
+def _route(conn_factory: ConnectionFactory | SearchSession, query: str, expand: bool) -> tuple[Gas2Trace, tuple[float, ...]]:
     import retrieval
 
     query_vec = tuple(retrieval.compute_query_fingerprint(query))
@@ -79,7 +81,9 @@ def _route(conn_factory, query: str) -> tuple[Gas2Trace, tuple[float, ...]]:
     with _connection(conn_factory, retain=True) as conn, conn.cursor() as cursor:
         primary, total = retrieval.stage1_route_shards(cursor, vector, top_shards=2)
         ids = [item["shard_id"] for item in primary]
-        neighbors = retrieval.get_one_hop_neighbors(cursor, ids, max_neighbors=2)
+        neighbors = []
+        if expand and ids:
+            neighbors = retrieval.get_one_hop_neighbors(cursor, ids, max_neighbors=2)
 
     count = len(primary) + len(neighbors)
     reduction = 0.0
@@ -98,14 +102,26 @@ def _route(conn_factory, query: str) -> tuple[Gas2Trace, tuple[float, ...]]:
 
 
 def make_routing_handler(conn_factory: ConnectionFactory | SearchSession) -> StageHandler:
-    async def route(state: PipelineState, active_algorithms, required_adapters):
+    async def route(
+        state: PipelineState, active_algorithms: tuple[str, ...], required_adapters: tuple[str, ...],
+    ) -> StageExecutionResult:
         if state.mounted_rack_ids or state.mounted_shard_ids:
             decision = RoutingDecision(
                 rack_ids=state.mounted_rack_ids, shard_ids=state.mounted_shard_ids
             )
             return StageExecutionResult({"routing": decision})
 
-        trace, vector = await asyncio.to_thread(_route, conn_factory, state.original_query)
+        if "metadata_router" in active_algorithms:
+            trace = Gas2Trace(
+                mode="EMPTY_SCOPE", mounted_shard_ids=(), mounted_rack_ids=(),
+                stage1_routed_shards=(), stage2_graph_neighbors=(), total_shards=0,
+                shards_searched=0, search_space_reduction_pct=0.0,
+            )
+            return EmptyResult({"routing": RoutingDecision(), "gas2_trace": trace})
+
+        trace, vector = await asyncio.to_thread(
+            _route, conn_factory, state.original_query, "cskg_expansion" in active_algorithms
+        )
         targets = trace.stage1_routed_shards + trace.stage2_graph_neighbors
         decision = RoutingDecision(shard_ids=tuple(item.shard_id for item in targets), query_vec=vector)
         return StageExecutionResult({"routing": decision, "gas2_trace": trace})
@@ -129,13 +145,15 @@ def _evidence(state: PipelineState, chunk: dict) -> Evidence:
         shard = shard if shard in shards else None
 
     fields = {key: chunk[key] for key in _CHUNK_FIELDS}
-    for key in ("calibrated_score", "transformation_history", "document_id", "chunk_id"):
+    for key in ("calibrated_score", "transformation_history", "document_id", "chunk_id", "score_type"):
         if key in chunk:
             fields[key] = chunk[key]
     return Evidence.from_legacy_chunk(fields, rack_id=rack, shard_id=shard)
 
 
-def _retrieve(conn_factory: ConnectionFactory | SearchSession, state: PipelineState) -> StageExecutionResult:
+def _retrieve(
+    conn_factory: ConnectionFactory | SearchSession, state: PipelineState, algorithms: tuple[str, ...]
+) -> StageExecutionResult:
     from retrieval import run_gas2_retrieval
 
     shards = state.mounted_shard_ids
@@ -146,7 +164,23 @@ def _retrieve(conn_factory: ConnectionFactory | SearchSession, state: PipelineSt
         and state.stage_records[-1].stage_id == StageId.ROUTING
         and state.stage_records[-1].outcome == StageOutcome.COMMITTED
     )
-    options = {}
+    options: dict[str, Any] = {}
+    if not state.toggles.routing:
+        options["bypass_routing"] = True
+    configured = state.pipeline_config is not None or bool(state.toggles.selected_algorithms)
+    if configured or not state.toggles.routing:
+        mode = "gas2_retrieval"
+        if algorithms in (("dense_vector",), ("lexical_fts",)):
+            mode = algorithms[0]
+        options["retrieval_mode"] = mode
+        if state.toggles.routing and not shards and not state.mounted_rack_ids and not planned:
+            # A degraded routing stage must never silently widen the search scope.
+            return EmptyResult({"selected_context_ids": ()})
+        if planned and state.gas2_trace is not None and not state.routing.shard_ids:
+            trace = state.gas2_trace.model_copy(update={
+                "retrieval_mode": mode, "dense_candidates": 0, "lexical_candidates": 0,
+            })
+            return EmptyResult({"gas2_trace": trace, "selected_context_ids": ()})
     if planned:
         options["planned_shard_ids"] = list(state.routing.shard_ids)
         options["query_vec"] = state.routing.query_vec
@@ -161,9 +195,9 @@ def _retrieve(conn_factory: ConnectionFactory | SearchSession, state: PipelineSt
             **options,
         )
 
-    if planned:
+    if planned and state.gas2_trace is not None:
         routing_trace = state.gas2_trace.model_dump()
-        for key in ("fusion_method", "dense_candidates", "lexical_candidates"):
+        for key in ("fusion_method", "dense_candidates", "lexical_candidates", "retrieval_mode"):
             if key in trace:
                 routing_trace[key] = trace[key]
         trace = routing_trace
@@ -179,8 +213,10 @@ def _retrieve(conn_factory: ConnectionFactory | SearchSession, state: PipelineSt
 
 
 def make_retrieval_handler(conn_factory: ConnectionFactory | SearchSession) -> StageHandler:
-    async def retrieve(state: PipelineState, active_algorithms, required_adapters):
-        return await asyncio.to_thread(_retrieve, conn_factory, state)
+    async def retrieve(
+        state: PipelineState, active_algorithms: tuple[str, ...], required_adapters: tuple[str, ...],
+    ) -> StageExecutionResult:
+        return await asyncio.to_thread(_retrieve, conn_factory, state, active_algorithms)
 
     return retrieve
 
@@ -210,23 +246,70 @@ def _synthesize(state: PipelineState) -> AnswerObject:
     )
 
 
+_CITATION = re.compile(r"\[(?:(source|chunk)\s*[:#]?\s*([^\]\n]+)|(\d+))\]", re.I)
+
+
+def verify_citations(state: PipelineState, text: str) -> CitationGrounding:
+    positions = {str(i) for i in range(1, len(state.selected_context_ids) + 1)}
+    sources = set()
+    chunks = set()
+    for item in state.evidence_ledger:
+        sources.update((item.title_or_url, item.source_url, item.document_id, item.shard_id, item.rack_id))
+        chunks.update((item.chunk_id, item.evidence_id))
+    found = 0
+    unverified = []
+    for match in _CITATION.finditer(text):
+        found += 1
+        kind, reference, number = match.groups()
+        key = (reference or number).strip()
+        if kind and kind.lower() == "chunk":
+            valid = key in chunks
+        elif number:
+            valid = key in positions
+        else:
+            valid = key in sources or key in positions
+        if not valid:
+            unverified.append(match.group())
+    return CitationGrounding(
+        citations_found=found, citations_verified=found - len(unverified),
+        unverified_citations=tuple(unverified),
+    )
+
+
 def make_synthesis_handler() -> StageHandler:
-    async def synthesize(state: PipelineState, active_algorithms, required_adapters):
+    async def synthesize(
+        state: PipelineState, active_algorithms: tuple[str, ...], required_adapters: tuple[str, ...],
+    ) -> StageExecutionResult:
         answer = await asyncio.to_thread(_synthesize, state)
+        updates: dict[str, Any] = {"answer": answer}
+        if "citation_grounding" in active_algorithms:
+            updates["citation_grounding"] = verify_citations(state, answer.text)
         return StageExecutionResult(
-            {"answer": answer},
+            updates,
             insufficient_evidence=not state.selected_context_ids,
         )
 
     return synthesize
 
 
-async def _keep_query(state, active_algorithms, required_adapters):
+async def _keep_query(
+    state: PipelineState, active_algorithms: tuple[str, ...], required_adapters: tuple[str, ...],
+) -> StageExecutionResult:
     return StageExecutionResult()
 
 
-async def _guard_context(state, active_algorithms, required_adapters):
-    ids = guard_evidence_selection(state.evidence_ledger, state.selected_context_ids)
+async def _guard_context(
+    state: PipelineState, active_algorithms: tuple[str, ...], required_adapters: tuple[str, ...],
+) -> StageExecutionResult:
+    ledger = {item.evidence_id: item for item in state.evidence_ledger}
+    items = [ledger[key] for key in state.selected_context_ids]
+    if "deduplication" in active_algorithms:
+        items = deduplicate(items)
+    if "mmr" in active_algorithms:
+        items = mmr(items)
+    ids = guard_evidence_selection(
+        state.evidence_ledger, [item.evidence_id for item in items], min_keep=1
+    )
     return StageExecutionResult({"selected_context_ids": ids})
 
 

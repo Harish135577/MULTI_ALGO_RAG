@@ -1,8 +1,8 @@
 from math import isfinite
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 import llm_engine
-from core.contracts import AuthorizationBoundaryError, Evidence
+from core.contracts import AuthorizationBoundaryError, Evidence, ScoreType
 from core.merge import fuse_evidence_lists
 from cskg import get_one_hop_neighbors
 from llm_engine import generate_offline_answer
@@ -64,6 +64,9 @@ def stage1_route_shards(
     return selected, total_active_shards
 
 
+type RetrievalMode = Literal["dense_vector", "lexical_fts", "gas2_retrieval"]
+
+
 def run_gas2_retrieval(
     conn,
     query: str,
@@ -72,11 +75,20 @@ def run_gas2_retrieval(
     top_k: int = 5,
     query_vec: Optional[List[float]] = None,
     planned_shard_ids: Optional[List[str]] = None,
+    *,
+    bypass_routing: bool = False,
+    retrieval_mode: RetrievalMode | None = None,
 ) -> Tuple[List[Dict], Dict]:
     """Search mounted sources or route the query to matching shards and their neighbors."""
-    if query_vec is None:
+    dense_enabled = retrieval_mode != "lexical_fts"
+    lexical_enabled = retrieval_mode != "dense_vector"
+    global_search = bypass_routing and not (rack_ids or shard_ids)
+    needs_route = not (rack_ids or shard_ids or bypass_routing) and planned_shard_ids is None
+    if global_search:
+        top_k = max(0, min(top_k, 50))
+    if query_vec is None and (needs_route or dense_enabled):
         query_vec = compute_query_fingerprint(query)
-    q_vec_str = _vec_to_pg(query_vec)
+    q_vec_str = _vec_to_pg(query_vec) if query_vec is not None else None
 
     trace: Dict = {
         "mode": "GAS2_THREE_STAGE",
@@ -88,6 +100,11 @@ def run_gas2_retrieval(
         "shards_searched": 0,
         "search_space_reduction_pct": 0.0,
     }
+
+    if bypass_routing:
+        trace["routing_bypassed"] = True
+    if retrieval_mode:
+        trace["retrieval_mode"] = retrieval_mode
 
     title = "s.title"
     join = 'LEFT JOIN knowledge_shards s ON s.id = c."shardId"'
@@ -108,6 +125,10 @@ def run_gas2_retrieval(
             join = ""
             predicate = 'c."rackId" = ANY(%s)'
             filters = (rack_ids,)
+        elif global_search:
+            trace["mode"] = "CORPUS_WIDE"
+            predicate = 's."isEncrypted" = false AND s."docCount" > 0'
+            filters = ()
         elif planned_shard_ids is not None:
             trace["shards_searched"] = len(planned_shard_ids)
             filters = (list(planned_shard_ids),) if planned_shard_ids else ()
@@ -131,34 +152,39 @@ def run_gas2_retrieval(
             filters = (target_shard_ids,) if target_shard_ids else ()
 
         dense, lexical = [], []
-        if filters:
+        if filters or global_search:
             candidate_k = max(top_k * 4, 20)
+            score = "1 - (c.embedding <=> %s::vector) AS dense_score"
+            if not dense_enabled:
+                score = "ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', %s)) AS lexical_score"
             select = f"""
                 SELECT c.id, c."documentId", c.content, c.metadata, c."rackId", c."shardId",
-                       {title} AS shard_title, 1 - (c.embedding <=> %s::vector) AS dense_score
+                       {title} AS shard_title, {score}
                 FROM document_chunks c
                 {join}
             """
-            cur.execute(
-                select + f"""
-                    WHERE ({predicate}) AND c.embedding IS NOT NULL
-                    ORDER BY c.embedding <=> %s::vector ASC
-                    LIMIT %s
-                """,
-                (q_vec_str, *filters, q_vec_str, candidate_k),
-            )
-            dense = cur.fetchall()
-            cur.execute(
-                select + f"""
-                    WHERE to_tsvector('english', c.content) @@ plainto_tsquery('english', %s)
-                      AND ({predicate})
-                    ORDER BY ts_rank(to_tsvector('english', c.content),
-                                     plainto_tsquery('english', %s)) DESC, c.id
-                    LIMIT %s
-                """,
-                (q_vec_str, query, *filters, query, candidate_k),
-            )
-            lexical = cur.fetchall()
+            if dense_enabled:
+                cur.execute(
+                    select + f"""
+                        WHERE ({predicate}) AND c.embedding IS NOT NULL
+                        ORDER BY c.embedding <=> %s::vector ASC
+                        LIMIT %s
+                    """,
+                    (q_vec_str, *filters, q_vec_str, candidate_k),
+                )
+                dense = cur.fetchall()
+            if lexical_enabled:
+                cur.execute(
+                    select + f"""
+                        WHERE to_tsvector('english', c.content) @@ plainto_tsquery('english', %s)
+                          AND ({predicate})
+                        ORDER BY ts_rank(to_tsvector('english', c.content),
+                                         plainto_tsquery('english', %s)) DESC, c.id
+                        LIMIT %s
+                    """,
+                    (q_vec_str if dense_enabled else query, query, *filters, query, candidate_k),
+                )
+                lexical = cur.fetchall()
 
     groups = []
     for rows in (dense, lexical):
@@ -168,13 +194,17 @@ def run_gas2_retrieval(
             if shard_ids or rack_ids:
                 if item.shard_id not in (shard_ids or ()) and item.rack_id not in (rack_ids or ()):
                     raise AuthorizationBoundaryError("Chunk outside mounted sources")
-            elif item.shard_id not in filters[0]:
+            elif not global_search and item.shard_id not in filters[0]:
                 raise AuthorizationBoundaryError("Chunk outside planned shards")
             group.append(item)
         groups.append(group)
 
-    # Older projections without chunk IDs cannot safely identify cross-branch matches.
-    if any(item.chunk_id is None for group in groups for item in group):
+    if retrieval_mode:
+        trace.update(dense_candidates=len(dense), lexical_candidates=len(lexical))
+    if not (dense_enabled and lexical_enabled):
+        ranked = (groups[0] if dense_enabled else groups[1])[:top_k]
+    elif retrieval_mode is None and any(item.chunk_id is None for group in groups for item in group):
+        # Older projections have no stable identity for cross-branch matches.
         ranked = (groups[0] or groups[1])[:top_k]
     else:
         ranked = fuse_evidence_lists(groups, rrf_k=60, top_k=top_k)
@@ -182,7 +212,10 @@ def run_gas2_retrieval(
 
     results = []
     for item in ranked:
-        results.append(item.model_dump(exclude={"provenance_hash", "evidence_id", "score_type"}))
+        chunk = item.model_dump(exclude={"provenance_hash", "evidence_id", "score_type"})
+        if not dense_enabled:
+            chunk["score_type"] = ScoreType.LEXICAL_FTS
+        results.append(chunk)
     return results, trace
 
 
@@ -194,13 +227,13 @@ def _candidate(row: dict) -> Evidence:
     if not title:
         title = meta.get("title") or (f"Rack: {row['rackId']}" if row.get("rackId") else "Local Shard")
     # A lexical hit may have a missing or zero-norm embedding (undefined cosine).
-    cosine = float(row.get("dense_score") or 0.0)
+    score = float(row.get("lexical_score", row.get("dense_score")) or 0.0)
     return Evidence(
         content=row["content"],
         source_url=meta.get("source_url"),
         title_or_url=title,
         dia_level=meta.get("dia_level") or "L0",
-        score=round(cosine, 4) if isfinite(cosine) else 0.0,
+        score=round(score, 4) if isfinite(score) else 0.0,
         rack_id=row.get("rackId"),
         shard_id=row.get("shardId"),
         document_id=row.get("documentId"),

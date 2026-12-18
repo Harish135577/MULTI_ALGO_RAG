@@ -23,6 +23,8 @@ class AlgorithmDescriptor(BaseModel):
     algorithm_id: str = Field(min_length=1)
     stage: StageId
     display_name: str = Field(min_length=1)
+    executable: bool = False
+    required_adapters: tuple[str, ...] = ()
     status: Literal["live", "planned"] = "planned"
     mutates_working_query: bool = False
     requires_original_query_intent: bool = False
@@ -39,10 +41,15 @@ _DEFAULT_SELECTIONS = {
 }
 
 
-def _descriptor(algorithm_id: str, stage: StageId, name: str, **flags) -> AlgorithmDescriptor:
+def _descriptor(
+    algorithm_id: str, stage: StageId, name: str, *, executable: bool = False, **flags
+) -> AlgorithmDescriptor:
+    default = algorithm_id in _DEFAULT_SELECTIONS.get(stage, ())
     return AlgorithmDescriptor(
         algorithm_id=algorithm_id, stage=stage, display_name=name,
-        status="live" if algorithm_id in _DEFAULT_SELECTIONS.get(stage, ()) else "planned",
+        # Preserve the original registry status for clients identifying GAS² defaults.
+        status="live" if default else "planned",
+        executable=default or executable,
         **flags,
     )
 
@@ -60,20 +67,23 @@ _ALGORITHMS = (
     _descriptor("step_back", StageId.QUERY, "Step-back prompting", mutates_working_query=True),
     _descriptor("intent_classifier", StageId.ROUTING, "Intent classifier",
                 requires_original_query_intent=True),
-    _descriptor("metadata_router", StageId.ROUTING, "Metadata router"),
-    _descriptor("dense_vector", StageId.RETRIEVAL, "Dense vector",
+    _descriptor("metadata_router", StageId.ROUTING, "Metadata router", executable=True,
+                blocked_with=("gas2_shard_router", "cskg_expansion")),
+    _descriptor("dense_vector", StageId.RETRIEVAL, "Dense vector", executable=True,
                 produced_score_type=ScoreType.COSINE_SIMILARITY),
-    _descriptor("lexical_fts", StageId.RETRIEVAL, "Lexical full-text search"),
+    _descriptor("lexical_fts", StageId.RETRIEVAL, "Lexical full-text search", executable=True,
+                produced_score_type=ScoreType.LEXICAL_FTS),
     _descriptor("bm25", StageId.RETRIEVAL, "BM25", produced_score_type=ScoreType.BM25),
     _descriptor("cohere_rerank", StageId.RERANKING, "Cohere rerank", produced_score_type=ScoreType.RERANK),
     _descriptor("cross_encoder", StageId.RERANKING, "Cross-encoder",
                 produced_score_type=ScoreType.RERANK),
-    _descriptor("mmr", StageId.RERANKING, "Maximal marginal relevance", can_drop_evidence=True),
-    _descriptor("deduplication", StageId.RERANKING, "Deduplication", can_drop_evidence=True),
+    _descriptor("mmr", StageId.RERANKING, "Maximal marginal relevance", executable=True, can_drop_evidence=True),
+    _descriptor("deduplication", StageId.RERANKING, "Deduplication", executable=True,
+                can_drop_evidence=True, required_adapters=("coverage_preserving_evidence_guard",)),
     _descriptor("crag", StageId.SYNTHESIS, "Corrective RAG"),
     _descriptor("self_rag", StageId.SYNTHESIS, "Self-RAG"),
     _descriptor("self_critique", StageId.SYNTHESIS, "Self-critique", rewrites_grounded_claims=True),
-    _descriptor("citation_grounding", StageId.SYNTHESIS, "Citation grounding"),
+    _descriptor("citation_grounding", StageId.SYNTHESIS, "Citation grounding", executable=True),
 )
 
 DEFAULT_ALGORITHM_REGISTRY = MappingProxyType({item.algorithm_id: item for item in _ALGORITHMS})
@@ -98,9 +108,21 @@ def configured_toggles(config: PipelineConfig) -> StageToggleConfig:
                 raise PipelineSelectionError(f"Unknown algorithm: {key}")
             if descriptor.stage != stage:
                 raise PipelineSelectionError(f"{key} belongs to {descriptor.stage.value}, not {name}")
-            if descriptor.status != "live":
+            if not descriptor.executable:
                 raise PipelineSelectionError(f"{key} is planned and cannot run yet")
         selections[stage] = tuple(sorted(set(ids)))
+    if flags.routing and StageId.ROUTING in selections:
+        routing = selections[StageId.ROUTING]
+        if not routing:
+            raise PipelineSelectionError("Select a router or disable routing")
+        if "cskg_expansion" in routing and "gas2_shard_router" not in routing:
+            raise PipelineSelectionError("cskg_expansion requires gas2_shard_router")
+    if flags.retrieval and selections.get(StageId.RETRIEVAL) == ():
+        raise PipelineSelectionError("Select a retrieval algorithm or disable retrieval")
+    if flags.synthesis and "offline_llm_synthesis" not in selections.get(
+        StageId.SYNTHESIS, _DEFAULT_SELECTIONS[StageId.SYNTHESIS]
+    ):
+        raise PipelineSelectionError("Enabled synthesis requires offline_llm_synthesis")
     return flags.model_copy(update={"selected_algorithms": selections})
 
 
@@ -146,6 +168,13 @@ def _adapter_issues(active: Mapping[StageId, list[AlgorithmDescriptor]]) -> list
             "evidence_ledger_claim_verifier",
             "Verify rewritten claims against the evidence ledger.",
         )
+    declared = {issue.required_adapter for issue in issues}
+    for stage, descriptors in active.items():
+        for descriptor in descriptors:
+            for adapter in descriptor.required_adapters:
+                if adapter not in declared:
+                    require(stage, adapter, f"{descriptor.algorithm_id} requires {adapter}")
+                    declared.add(adapter)
     return issues
 
 

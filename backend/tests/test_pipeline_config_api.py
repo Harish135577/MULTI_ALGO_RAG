@@ -124,7 +124,11 @@ def test_all_masks_control_execution(endpoint):
     ({"selected_algorithms": {"query": ["unknown"]}}, "Unknown algorithm"),
     ({"selected_algorithms": {"query": ["gas2_retrieval"]}}, "belongs to retrieval"),
     ({"stage_mask": 0, "selected_algorithms": {"query": ["hyde"]}}, "planned"),
-    ({"selected_algorithms": {"synthesis": ["self_critique"]}}, "planned"),
+    ({"selected_algorithms": {"query": ["multi_query"]}}, "planned"),
+    ({"selected_algorithms": {"synthesis": ["crag"]}}, "planned"),
+    ({"selected_algorithms": {"synthesis": ["self_rag"]}}, "planned"),
+    ({"selected_algorithms": {"reranking": ["cohere_rerank"]}}, "planned"),
+    ({"selected_algorithms": {"retrieval": ["bm25"]}}, "planned"),
     ({"selected_algorithms": {"retrieval": "gas2_retrieval"}}, "selected_algorithms"),
 ])
 def test_invalid_config_rejected_before_execution(endpoint, config, detail):

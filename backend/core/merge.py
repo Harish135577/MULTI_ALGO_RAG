@@ -1,6 +1,9 @@
 """Rank fusion and evidence selection for the retrieval pipeline."""
 
+import re
 from collections.abc import Sequence
+
+import numpy as np
 
 from core.contracts import Evidence
 
@@ -64,3 +67,39 @@ def guard_evidence_selection(
     if selected:
         return tuple(selected)
     return tuple(available)[:min_keep]
+
+
+def deduplicate(items: Sequence[Evidence]) -> list[Evidence]:
+    seen: set[str] = set()
+    kept = []
+    for item in items:
+        key = " ".join(re.findall(r"\w+", item.content.casefold()))
+        if key not in seen:
+            seen.add(key)
+            kept.append(item)
+    return kept
+
+
+def mmr(items: Sequence[Evidence], *, weight: float = 0.7) -> list[Evidence]:
+    """Greedy MMR with Jaccard redundancy and stable retrieval-order ties."""
+    if len(items) < 2:
+        return list(items)
+    tokens = [set(re.findall(r"\w+", item.content.casefold())) for item in items]
+    scores = np.array([
+        item.calibrated_score if item.calibrated_score is not None else item.score
+        for item in items
+    ], dtype=float)
+    scores /= max(float(np.max(np.abs(scores))), 1e-12)
+    redundancy = np.zeros(len(items))
+    remaining = np.ones(len(items), dtype=bool)
+    ordered = []
+    for _ in items:
+        utility = weight * scores - (1 - weight) * redundancy
+        index = int(np.argmax(np.where(remaining, utility, -np.inf)))
+        remaining[index] = False
+        ordered.append(items[index])
+        for other in np.flatnonzero(remaining):
+            common = len(tokens[index] & tokens[other])
+            union = len(tokens[index]) + len(tokens[other]) - common
+            redundancy[other] = max(redundancy[other], common / union if union else 1.0)
+    return ordered
