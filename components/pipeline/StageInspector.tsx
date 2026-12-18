@@ -1,13 +1,15 @@
 import { Badge } from "@/components/ui";
-import type { Stage } from "./stages";
+import type { LiveId, Stage } from "./stages";
 
 interface InspectorProps {
   stage: Stage;
   enabled: boolean;
+  selected: readonly LiveId[];
+  onAlgorithm: (id: LiveId) => void;
   onToggle: () => void;
 }
 
-export function StageInspector({ stage, enabled, onToggle }: InspectorProps) {
+export function StageInspector({ stage, enabled, onToggle, selected, onAlgorithm }: InspectorProps) {
   return (
     <section aria-labelledby="stage-title" className="min-w-0 space-y-5 p-5 sm:p-7">
       <div className="flex items-center justify-between gap-3">
@@ -22,10 +24,12 @@ export function StageInspector({ stage, enabled, onToggle }: InspectorProps) {
       </div>
       <p className="text-sm leading-6 text-secondary">{stage.purpose}</p>
       <fieldset className="space-y-2">
-        <legend className="mb-3 text-xs font-medium text-secondary">Live algorithms run together when the stage is on.</legend>
+        <legend className="mb-3 text-xs font-medium text-secondary">Select the algorithms to run in this stage.</legend>
         {stage.algorithms.map(({ id, label, status }) => (
           <label key={id} className="flex items-center gap-3 rounded-xl border border-border bg-surface p-3">
-            <input type="checkbox" disabled checked={enabled && status === "live"} className="size-4 accent-accent" />
+            <input type="checkbox" disabled={!enabled || status === "planned"}
+              checked={enabled && status === "live" && selected.includes(id)}
+              onChange={() => { if (status === "live") onAlgorithm(id); }} className="size-4 accent-accent" />
             <span className="flex-1 text-sm font-medium">{label}</span>
             <Badge variant={status === "live" && enabled ? "accent" : "neutral"}>
               {status === "planned" ? "Planned" : enabled ? "Live" : "Off"}

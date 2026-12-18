@@ -56,6 +56,7 @@ class ResultReason(StrEnum):
 
 class ScoreType(StrEnum):
     COSINE_SIMILARITY = "cosine_similarity"
+    LEXICAL_FTS = "lexical_fts"
     BM25 = "bm25"
     HYBRID = "hybrid"
     RERANK = "rerank"
@@ -256,7 +257,15 @@ def _freeze_list(value: object) -> object:
 type _LegacyArray[T] = Annotated[tuple[T, ...], BeforeValidator(_freeze_list)]
 
 
+class CitationGrounding(_Contract):
+    citations_found: int
+    citations_verified: int
+    unverified_citations: tuple[str, ...]
+
+
 class Gas2Trace(_Contract):
+    routing_bypassed: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    retrieval_mode: str | None = Field(default=None, exclude_if=lambda value: value is None)
     mode: str
     mounted_shard_ids: _LegacyArray[str]
     mounted_rack_ids: _LegacyArray[str]
@@ -294,6 +303,7 @@ class PipelineState(_Contract):
     selected_context_ids: tuple[str, ...] = ()
     gas2_trace: Gas2Trace | None = None
     answer: AnswerObject | None = None
+    citation_grounding: CitationGrounding | None = None
     compatibility: CompatibilityReport = CompatibilityReport()
     errors: tuple[ErrorRecord, ...] = ()
     stage_records: tuple[StageRecord, ...] = ()
@@ -378,7 +388,15 @@ class PipelineState(_Contract):
                 "trace": [event.model_dump(mode="json") for event in self.trace],
             }
             if self.pipeline_config is not None:
-                response["pase_meta"].update(self.pipeline_config.metadata())
+                meta = response["pase_meta"]
+                meta.update(self.pipeline_config.metadata())
+                if not self.toggles.routing:
+                    meta["routing_bypassed"] = True
+                if self.gas2_trace and self.gas2_trace.retrieval_mode:
+                    for key in ("retrieval_mode", "dense_candidates", "lexical_candidates"):
+                        meta[key] = getattr(self.gas2_trace, key)
+                if self.citation_grounding:
+                    meta["citation_grounding"] = self.citation_grounding.model_dump(mode="json")
         return response
 
 

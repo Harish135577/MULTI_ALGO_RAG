@@ -21,6 +21,8 @@ export interface Stage2Neighbor {
 
 export interface Gas2Trace {
   mode?: string;
+  retrieval_mode?: PaseMeta["retrieval_mode"];
+  routing_bypassed?: boolean;
   fusion_method?: string;
   dense_candidates?: number;
   lexical_candidates?: number;
@@ -39,6 +41,8 @@ interface Gas2TraceBadgeProps {
 }
 
 const modes: Record<string, string> = {
+  CORPUS_WIDE: "Active corpus",
+  EMPTY_SCOPE: "No mounted sources",
   GAS2_THREE_STAGE: "Global auto-routing",
   MOUNTED_SHARDS: "Mounted shards",
   SCRAPING_RACKS: "Web racks",
@@ -47,6 +51,8 @@ const modes: Record<string, string> = {
 
 export default function Gas2TraceBadge({ trace, meta }: Gas2TraceBadgeProps) {
   if (!trace?.mode && !meta) return null;
+  const citations = meta?.citation_grounding;
+  const retrieval = meta?.retrieval_mode ?? trace?.retrieval_mode;
   const synthesis = meta?.trace.find((event) => event.stage_id === "synthesis");
   return (
     <div className="text-sm text-secondary">
@@ -85,6 +91,16 @@ export default function Gas2TraceBadge({ trace, meta }: Gas2TraceBadgeProps) {
             </ol>
           )}
           {synthesis?.model_used && <p>Model · {synthesis.model_used}</p>}
+          {(meta?.routing_bypassed || trace?.routing_bypassed) && <p>Routing bypassed</p>}
+          {citations && (
+            <p>Citations verified · {citations.citations_verified}/{citations.citations_found}
+              {citations.unverified_citations.length > 0 &&
+                <span className="text-amber-700"> · Unverified {citations.unverified_citations.join(", ")}</span>}
+            </p>
+          )}
+          {retrieval && <p>Retrieval · {retrieval.replaceAll("_", " ")}
+            {!trace?.fusion_method && ` · Dense ${meta?.dense_candidates ?? trace?.dense_candidates ?? 0} · Lexical ${meta?.lexical_candidates ?? trace?.lexical_candidates ?? 0}`}
+          </p>}
           {trace?.fusion_method && (
             <p>Fusion · {trace.fusion_method.toUpperCase()}
               {trace.dense_candidates != null && ` · Dense ${trace.dense_candidates}`}

@@ -15,7 +15,9 @@ from core.compatibility import (
 from core.contracts import (
     AnswerObject,
     AuthorizationBoundaryError,
+    CompatibilityIssue,
     CompatibilityLevel,
+    CompatibilityReport,
     ContractError,
     ContractViolationError,
     ErrorCategory,
@@ -136,18 +138,42 @@ def _completion(state: PipelineState, executions: list[StageExecution]) -> RunSt
     return RunStatus.COMPLETED
 
 
+_BRIDGE_STAGES = {
+    "rank_or_calibrated_fusion": StageId.RETRIEVAL,
+    "coverage_preserving_evidence_guard": StageId.RERANKING,
+}
+
+
 class PipelineOrchestrator:
     def __init__(
         self,
         handlers: Mapping[StageId, StageHandler],
         registry: Mapping[str, AlgorithmDescriptor] | None = None,
         stage_timeouts: Mapping[StageId, float] | None = None,
+        active_adapters: Mapping[str, StageId] | None = None,
     ) -> None:
+        self.active_adapters = dict(_BRIDGE_STAGES if active_adapters is None else active_adapters)
         self.handlers = dict(handlers)
         self.registry = dict(registry) if registry is not None else None
         self.timeouts = dict(_TIMEOUTS)
         if stage_timeouts is not None:
             self.timeouts.update(stage_timeouts)
+
+    def _check_bridges(self, report: CompatibilityReport) -> CompatibilityReport:
+        required_by = {issue.required_adapter: issue.stage_id for issue in report.issues}
+        missing = []
+        for bridge in report.required_adapters:
+            stage = required_by[bridge]
+            if self.active_adapters.get(bridge) != stage or not callable(self.handlers.get(stage)):
+                missing.append(CompatibilityIssue(
+                    stage_id=stage, level=CompatibilityLevel.BLOCKED,
+                    message=f"Missing or inactive required adapter: {bridge}",
+                ))
+        if not missing:
+            return report
+        return report.model_copy(update={
+            "level": CompatibilityLevel.BLOCKED, "issues": report.issues + tuple(missing),
+        })
 
     async def run(self, state: PipelineState) -> PipelineRun:
         snapshot = state.model_dump()
@@ -156,6 +182,7 @@ class PipelineOrchestrator:
             toggles = configured_toggles(state.pipeline_config)
             snapshot["toggles"] = toggles
         report = evaluate_compatibility(toggles, self.registry)
+        report = self._check_bridges(report)
         snapshot["compatibility"] = report
         if report.level == CompatibilityLevel.BLOCKED:
             errors = list(state.errors)
