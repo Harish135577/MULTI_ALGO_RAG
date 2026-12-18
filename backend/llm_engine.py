@@ -3,13 +3,17 @@ import re
 import socket
 from dataclasses import dataclass
 from ipaddress import IPv6Address, ip_address
+from threading import BoundedSemaphore
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
+from core.inference import current_budget, positive_limit
+
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+_OLLAMA_SLOTS = BoundedSemaphore(positive_limit("OLLAMA_MAX_CONCURRENCY", 1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,7 +163,12 @@ def _request(
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     retried = False
     deadline = monotonic() + timeout
+    if local and not _OLLAMA_SLOTS.acquire(timeout=min(5.0, timeout)):
+        raise ProviderError("ollama_timeout")
     try:
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            raise ProviderError("ollama_timeout" if local else "provider_timeout")
         with httpx.Client(
             timeout=timeout, transport=_ProviderTransport(trust_env=False),
             follow_redirects=False, trust_env=False,
@@ -172,6 +181,9 @@ def _request(
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         raise ProviderError("ollama_timeout")
+                    budget = current_budget.get()
+                    if budget is not None and not budget.claim():
+                        raise ProviderError("budget_exhausted")
                     retried = True
                     payload = {**payload, "model": "llama3.1"}
                     response = client.post(url, json=payload, timeout=remaining)
@@ -193,25 +205,31 @@ def _request(
         raise ProviderError("empty_response") from None
     except (httpx.HTTPError, OSError):
         raise ProviderError("ollama_unavailable" if local else "provider_unavailable") from None
+    finally:
+        if local:
+            _OLLAMA_SLOTS.release()
 
 
 def _complete(
     provider: str, model: str, messages: list[dict[str, str]],
     base_url: str | None, api_key: str | None, *, probe: bool = False,
+    timeout_sec: float = 110.0, max_tokens: int | None = None,
 ) -> tuple[str, str, bool]:
     url = _endpoint(provider, base_url)
     key = _credential(provider, api_key)
     local = provider == "ollama"
     payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
+    if probe:
+        max_tokens = 8
     if local:
         payload["options"] = {"temperature": 0.2, "num_ctx": 4096}
-        if probe:
-            payload["options"]["num_predict"] = 8
-    elif probe:
-        payload["max_tokens"] = 8
+        if max_tokens is not None:
+            payload["options"]["num_predict"] = max_tokens
+    elif max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     data, retried = _request(
         provider, url + ("/api/chat" if local else "/chat/completions"), key, payload,
-        timeout=10.0 if probe else 110.0, retry_local=local and not probe,
+        timeout=10.0 if probe else timeout_sec, retry_local=local and max_tokens is None,
     )
     try:
         message = data["message"] if local else data["choices"][0]["message"]
@@ -296,9 +314,33 @@ def generate_offline_answer(query: str, chunks: list[dict[str, Any]], selected_m
     return synthesize_grounded_answer_detailed(query, chunks, selected_model)["answer"]
 
 
+def _generation_target(model: str, online: bool, provider: str | None) -> tuple[str, str]:
+    if online and provider != "ollama":
+        return provider or "", model
+    return "ollama", LOCAL_MODEL_MAP.get(model, model if provider == "ollama" else "llama3.1")
+
+
+def generate_auxiliary_text(
+    prompt: str, system_prompt: str, model: str, online: bool = False,
+    provider: str | None = None, base_url: str | None = None, api_key: str | None = None,
+    timeout_sec: float = 20.0, max_tokens: int = 140,
+) -> str:
+    selected, requested = _generation_target(model, online, provider)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": prompt},
+    ]
+    text, _, _ = _complete(
+        selected, requested, messages, base_url if online or provider == "ollama" else None,
+        api_key, timeout_sec=timeout_sec, max_tokens=max_tokens,
+    )
+    return text
+
+
 def synthesize_grounded_answer_detailed(
     query: str, chunks: list[dict[str, Any]], model: str = "llama3-8b", online: bool = False,
     provider: str | None = None, base_url: str | None = None, api_key: str | None = None,
+    timeout_sec: float = 110.0,
 ) -> dict[str, Any]:
     if not chunks:
         return {
@@ -309,18 +351,17 @@ def synthesize_grounded_answer_detailed(
 
     if not online and provider != "ollama":
         base_url = None
-    selected = (provider or "") if online else "ollama"
+    selected, requested = _generation_target(model, online, provider)
     local = selected == "ollama"
-    requested = model
-    if local:
-        requested = LOCAL_MODEL_MAP.get(model, model if provider == "ollama" else "llama3.1")
     system = "You are the GAS²-RAG offline assistant. " if local else ""
     messages = [
         {"role": "system", "content": system + "Be accurate, concise, and strictly grounded in the provided context."},
         {"role": "user", "content": build_rag_prompt(query, chunks)},
     ]
     try:
-        answer, actual, switched = _complete(selected, requested, messages, base_url, api_key)
+        answer, actual, switched = _complete(
+            selected, requested, messages, base_url, api_key, timeout_sec=timeout_sec,
+        )
         return {
             "answer": answer, "provider": selected, "model_used": actual,
             "used_fallback": switched,
@@ -329,7 +370,11 @@ def synthesize_grounded_answer_detailed(
     except ProviderError as exc:
         reason = str(exc)
 
-    label = "Offline" if local else "Online"
+    return snippet_fallback(chunks, selected, reason)
+
+
+def snippet_fallback(chunks: list[dict[str, Any]], selected: str, reason: str) -> dict[str, Any]:
+    label = "Offline" if selected == "ollama" else "Online"
     lines = [f"{label} LLM unavailable. Showing retrieved passages."]
     for index, chunk in enumerate(chunks, 1):
         snippet = chunk["content"].strip().replace("\n", " ")[:350]

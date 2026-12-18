@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from core.inference import InferenceBudget, current_budget
 from core.compatibility import (
     AlgorithmDescriptor, _DEFAULT_SELECTIONS, configured_toggles, evaluate_compatibility,
 )
@@ -56,6 +57,7 @@ class StageExecutionResult:
     result_reason: ResultReason = ResultReason.SUCCESS
     message: str = ""
     insufficient_evidence: bool = False
+    degraded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +119,9 @@ def _commit_result(
         if stage != StageId.SYNTHESIS or result.updates.get("answer") is None:
             raise ContractViolationError("Insufficient evidence requires a synthesis answer")
     answer = result.updates.get("answer")
-    degraded = stage == StageId.SYNTHESIS and isinstance(answer, AnswerObject) and answer.fallback_used
+    degraded = result.degraded or (
+        stage == StageId.SYNTHESIS and isinstance(answer, AnswerObject) and answer.fallback_used
+    )
     return commit_transition(
         state,
         stage,
@@ -139,6 +143,8 @@ def _completion(state: PipelineState, executions: list[StageExecution]) -> RunSt
 
 
 _BRIDGE_STAGES = {
+    "original_query_routing_guard": StageId.ROUTING,
+    "evidence_ledger_claim_verifier": StageId.SYNTHESIS,
     "rank_or_calibrated_fusion": StageId.RETRIEVAL,
     "coverage_preserving_evidence_guard": StageId.RERANKING,
 }
@@ -151,10 +157,13 @@ class PipelineOrchestrator:
         registry: Mapping[str, AlgorithmDescriptor] | None = None,
         stage_timeouts: Mapping[StageId, float] | None = None,
         active_adapters: Mapping[str, StageId] | None = None,
+        local_provider: bool = False,
     ) -> None:
         self.active_adapters = dict(_BRIDGE_STAGES if active_adapters is None else active_adapters)
+        self.local_provider = local_provider
         self.handlers = dict(handlers)
         self.registry = dict(registry) if registry is not None else None
+        self.transform_timeout = (stage_timeouts or {}).get(StageId.QUERY, 25.0)
         self.timeouts = dict(_TIMEOUTS)
         if stage_timeouts is not None:
             self.timeouts.update(stage_timeouts)
@@ -197,6 +206,16 @@ class PipelineOrchestrator:
             return PipelineRun(PipelineState.model_validate(snapshot), RunStatus.FAILED)
 
         state = PipelineState.model_validate(snapshot)
+        budget = None
+        if state.pipeline_config is not None or toggles.selected_algorithms:
+            budget = InferenceBudget.for_request(state.online and not self.local_provider)
+        token = current_budget.set(budget)
+        try:
+            return await self._run_stages(state)
+        finally:
+            current_budget.reset(token)
+
+    async def _run_stages(self, state: PipelineState) -> PipelineRun:
         executions = []
         for stage in STAGE_ORDER:
             if not getattr(state.toggles, stage.value):
@@ -225,16 +244,19 @@ class PipelineOrchestrator:
 
             # Frozen models still contain a mutable algorithm selection dictionary.
             isolated = PipelineState.model_validate(state)
+            timeout = self.timeouts[stage]
+            if stage == StageId.QUERY and {"hyde", "multi_query"}.intersection(algorithms):
+                timeout = self.transform_timeout
             result = await asyncio.wait_for(
                 handler(isolated, algorithms, state.compatibility.required_adapters),
-                timeout=self.timeouts[stage],
+                timeout=timeout,
             )
             committed = _commit_result(state, stage, result)
         except Exception as exc:
             elapsed = (perf_counter() - started) * 1000
             recovered = stage not in _REQUIRED and not isinstance(exc, AuthorizationBoundaryError)
-            if stage == StageId.SYNTHESIS:
-                message = "Synthesis failed"
+            if stage in (StageId.QUERY, StageId.SYNTHESIS):
+                message = f"{stage.value} failed"
             else:
                 message = str(exc) or type(exc).__name__
             error = ErrorRecord(stage_id=stage, category=_category(exc), message=message)

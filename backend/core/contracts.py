@@ -99,6 +99,16 @@ class QueryVariant(_Contract):
     weight: float = 1.0
 
 
+class InferenceSummary(_Contract):
+    llm_calls_used: int = 0
+    llm_budget_exhausted: bool = False
+    hyde_skipped_reason: str | None = None
+    multi_query_skipped_reason: str | None = None
+    self_critique_applied: bool = False
+    self_critique_revised: bool = False
+    self_critique_skipped_reason: str | None = None
+
+
 class RoutingDecision(_Contract):
     query_vec: tuple[float, ...] | None = None
     rack_ids: tuple[str, ...] = ()
@@ -303,6 +313,8 @@ class PipelineState(_Contract):
     pipeline_config: PipelineConfig | None = None
     toggles: StageToggleConfig = StageToggleConfig()
     query_variants: tuple[QueryVariant, ...] = ()
+    hyde_passage: str | None = None
+    inference: InferenceSummary = InferenceSummary()
     routing: RoutingDecision = RoutingDecision()
     evidence_ledger: tuple[Evidence, ...] = ()
     selected_context_ids: tuple[str, ...] = ()
@@ -399,6 +411,9 @@ class PipelineState(_Contract):
             if self.pipeline_config is not None:
                 meta = response["pase_meta"]
                 meta.update(self.pipeline_config.metadata())
+                meta.update(self.inference.model_dump())
+                meta["query_variants_count"] = len(self.query_variants)
+                meta["hyde_generated"] = bool(self.hyde_passage)
                 if not self.toggles.routing:
                     meta["routing_bypassed"] = True
                 if self.gas2_trace and self.gas2_trace.retrieval_mode:

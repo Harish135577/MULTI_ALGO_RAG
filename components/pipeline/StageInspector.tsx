@@ -30,7 +30,14 @@ export function StageInspector({ stage, enabled, onToggle, selected, onAlgorithm
             <input type="checkbox" disabled={!enabled || status === "planned"}
               checked={enabled && status === "live" && selected.includes(id)}
               onChange={() => { if (status === "live") onAlgorithm(id); }} className="size-4 accent-accent" />
-            <span className="flex-1 text-sm font-medium">{label}</span>
+            <span className="flex-1 text-sm font-medium">
+              {label}
+              {(id === "hyde" || id === "multi_query" || id === "self_critique") && (
+                <span className="mt-1 block text-xs font-normal text-secondary">
+                  1 extra LLM call if budget allows · Online BYOK may be faster
+                </span>
+              )}
+            </span>
             <Badge variant={status === "live" && enabled ? "accent" : "neutral"}>
               {status === "planned" ? "Planned" : enabled ? "Live" : "Off"}
             </Badge>

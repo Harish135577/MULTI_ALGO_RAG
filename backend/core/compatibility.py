@@ -62,8 +62,8 @@ _ALGORITHMS = (
     _descriptor("gas2_retrieval", StageId.RETRIEVAL, "GAS² retrieval",
                 produced_score_type=ScoreType.COSINE_SIMILARITY),
     _descriptor("offline_llm_synthesis", StageId.SYNTHESIS, "Offline LLM synthesis"),
-    _descriptor("hyde", StageId.QUERY, "HyDE", mutates_working_query=True),
-    _descriptor("multi_query", StageId.QUERY, "Multi-query", mutates_working_query=True),
+    _descriptor("hyde", StageId.QUERY, "HyDE", executable=True, mutates_working_query=True),
+    _descriptor("multi_query", StageId.QUERY, "Multi-query", executable=True, mutates_working_query=True),
     _descriptor("step_back", StageId.QUERY, "Step-back prompting", mutates_working_query=True),
     _descriptor("intent_classifier", StageId.ROUTING, "Intent classifier",
                 requires_original_query_intent=True),
@@ -82,7 +82,7 @@ _ALGORITHMS = (
                 can_drop_evidence=True, required_adapters=("coverage_preserving_evidence_guard",)),
     _descriptor("crag", StageId.SYNTHESIS, "Corrective RAG"),
     _descriptor("self_rag", StageId.SYNTHESIS, "Self-RAG"),
-    _descriptor("self_critique", StageId.SYNTHESIS, "Self-critique", rewrites_grounded_claims=True),
+    _descriptor("self_critique", StageId.SYNTHESIS, "Self-critique", executable=True, rewrites_grounded_claims=True),
     _descriptor("citation_grounding", StageId.SYNTHESIS, "Citation grounding", executable=True),
 )
 
