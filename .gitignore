@@ -29,3 +29,6 @@ backend/__pycache__/
 *.pyc
 node_modules/
 .next/
+
+!.env.example
+rag-*.dump

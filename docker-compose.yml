@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rag}
+      POSTGRES_DB: ${POSTGRES_DB:-multi_algo_rag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a URL-safe POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/init_local_db.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:?Set a URL-safe POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-multi_algo_rag}
+      USE_PASE_ORCHESTRATOR: ${USE_PASE_ORCHESTRATOR:-true}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-1}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      SCRAPER_API_URL: ${SCRAPER_API_URL:-http://host.docker.internal:8001}
+      LLM_MAX_CALLS: ${LLM_MAX_CALLS:-3}
+      LLM_LOCAL_BUDGET_SEC: ${LLM_LOCAL_BUDGET_SEC:-90}
+      LLM_LOCAL_RESERVE_SEC: ${LLM_LOCAL_RESERVE_SEC:-30}
+      LLM_ONLINE_BUDGET_SEC: ${LLM_ONLINE_BUDGET_SEC:-45}
+      LLM_ONLINE_RESERVE_SEC: ${LLM_ONLINE_RESERVE_SEC:-15}
+    # The optional Ollama service shares this network namespace. Use the
+    # loopback address accepted by the existing provider URL guard.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$$OLLAMA_BASE_URL" = "http://ollama:11434" ]; then
+          export OLLAMA_BASE_URL=http://127.0.0.1:11434
+        fi
+        exec uvicorn main:app --host 0.0.0.0 --port 8000
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes:
+      - hf_cache:/home/api/huggingface_cache
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-llm"]
+    network_mode: "service:backend"
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: 127.0.0.1:11434
+    volumes:
+      - ollama_data:/root/.ollama
+    # Linux with NVIDIA Container Toolkit: uncomment to reserve a GPU.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+volumes:
+  pgdata:
+  hf_cache:
+  ollama_data:
