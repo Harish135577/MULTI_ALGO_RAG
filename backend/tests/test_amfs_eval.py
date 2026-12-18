@@ -1,10 +1,14 @@
+import csv
 import json
 import math
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from backend.eval import metrics
 from backend.eval.datasets import load_builtin_corpus, load_jsonl_dataset
+from backend.eval.harness import diversify, fuse_chunks
 from backend.eval.run_eval import main
 
 
@@ -43,7 +47,12 @@ def test_ground_truth_includes_cross_domain_judgments():
     domains = {doc.id: doc.domain for doc in docs}
     assert len(set(domains.values())) >= 6
     cross_domain = 0
+    assert [q.id for q in queries if q.answerable] == [f"q{i}" for i in range(16)] + ["bay"]
+    assert sum(not q.answerable for q in queries) == 5
     for query in queries:
+        if not query.answerable:
+            assert query.relevant_doc_ids == ()
+            continue
         labels = {domains[key] for key in query.relevant_doc_ids}
         assert query.primary_domain in labels
         cross_domain += len(labels) > 1
@@ -87,6 +96,7 @@ def test_cli_reproducibility(tmp_path, capsys):
         assert set(results) == {
             "exhaustive_dense", "exhaustive_hybrid", "gas2_centroid_only", "gas2_plus_cskg",
             "fingerprint_ablation", "threshold_ablation",
+            "gas2_cskg_rrf", "gas2_cskg_rrf_mmr", "naive_dense", "adaptive_cskg_rrf_mmr",
         }
         assert results["gas2_plus_cskg"]["splits_triggered"] >= 1
         assert results["exhaustive_dense"]["chunk_reduction_pct"] == 0
@@ -108,3 +118,73 @@ def test_cli_reproducibility(tmp_path, capsys):
                 assert values.pop("latency_mean_ms") >= 0
         reports.append(report)
     assert reports[0] == reports[1]
+
+
+def test_rrf_combines_independent_chunk_ranks():
+    corpus = SimpleNamespace(owners=["first", "both", "third"], texts=["a", "b", "c"])
+    dense = {0: 0.99, 1: 0.7, 2: 0.1}
+    scores = fuse_chunks(corpus, dense, {0: 0.0, 1: 0.8, 2: 0.6}, depth=2)
+    assert list(scores) == [1, 0, 2]
+    assert scores[1] == pytest.approx(1 / 62 + 1 / 61)
+    assert scores[2] == pytest.approx(1 / 62)
+    assert fuse_chunks(corpus, dense, {0: 0, 1: 0}, 1) == {0: 1 / 61}
+
+
+def test_mmr_defers_redundant_document():
+    vectors = np.array([[1, 0], [1, 0], [0, 1]])
+    assert diversify([0, 1, 2], vectors, {0: 1, 1: 0.98, 2: 0.9}) == [0, 2, 1]
+
+
+def test_cutoff_metrics_and_abstention():
+    sweep = metrics.top_k_metrics([(["x", "a"], ["a"])], [1, 3])
+    assert sweep["1"] == dict(recall=0, precision=0, mrr=0, ndcg=0)
+    assert sweep["3"] == pytest.approx(dict(recall=1, precision=1 / 3, mrr=0.5, ndcg=1 / math.log2(3)))
+    rates = metrics.abstention_metrics([0.1, 0.2], [0, 0.1, 0.5], 0.2)
+    assert rates["abstention_precision"] == rates["abstention_recall"] == 2 / 3
+    assert rates["false_abstention_rate"] == 0.5
+    assert metrics.abstention_metrics([1.0], [], 0.2)["abstention_recall"] is None
+
+
+def test_sweep_exports_match_measured_values(tmp_path, capsys):
+    report_path = tmp_path / "report.json"
+    csv_path = tmp_path / "results.csv"
+    tex_path = tmp_path / "results.tex"
+    main(["--top-k-sweep", "3,5,10,20", "--output", str(report_path),
+          "--export-csv", str(csv_path), "--export-latex", str(tex_path)])
+    assert "K=20" in capsys.readouterr().out
+    report = json.loads(report_path.read_text())
+    results = report["results"]
+    assert results["naive_dense"] == results["exhaustive_dense"]
+    assert results["adaptive_cskg_rrf_mmr"] == results["gas2_cskg_rrf_mmr"]
+    assert results["exhaustive_dense"]["shard_recall"] == 1.0
+    sweep = results["gas2_cskg_rrf"]["top_k_sweep"]
+    assert list(sweep) == ["3", "5", "10", "20"]
+    assert sweep["5"]["recall"] == results["gas2_cskg_rrf"]["recall_at_5"]
+    with csv_path.open(newline="") as stream:
+        rows = [r for r in csv.DictReader(stream) if r["configuration"] == "gas2_cskg_rrf"]
+    assert [row["k"] for row in rows] == list(sweep)
+    for row in rows:
+        for key, value in sweep[row["k"]].items():
+            assert float(row[f"{key}_at_k"]) == value
+    tex = tex_path.read_text()
+    assert tex.count(r"\begin{tabular}") == tex.count(r"\end{tabular}") == 8
+    assert r"Chunks skipped \%" in tex
+    assert fr"gas2\_cskg\_rrf & {sweep['3']['recall']:.3f} & {sweep['3']['precision']:.3f}" in tex
+
+
+def test_only_unanswerable_queries(tmp_path):
+    path = tmp_path / "negative.jsonl"
+    path.write_text('{"id":"doc","text":"payment retries"}\n'
+                    '{"id":"neg","text":"nebula","relevant_doc_ids":[],"answerable":false}\n')
+    output = tmp_path / "report.json"
+    main(["--dataset", str(path), "--output", str(output), "--top-k-sweep", "5"])
+    report = json.loads(output.read_text())
+    assert report["unanswerable_queries"] == 1
+    assert report["results"]["gas2_cskg_rrf"]["recall_at_5"] is None
+
+
+@pytest.mark.parametrize("value", ["0", "5,-1", "3,,5", "x"])
+def test_invalid_cutoffs(value):
+    with pytest.raises(SystemExit) as error:
+        main(["--top-k-sweep", value])
+    assert error.value.code == 2

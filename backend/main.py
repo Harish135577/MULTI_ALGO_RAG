@@ -18,11 +18,12 @@ from psycopg2.extras import RealDictCursor, execute_values
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError, field_validator
 
 from analyzer import QuarantineError
 from core.adapters import SearchSession, build_default_gas2_orchestrator
-from core.contracts import CompatibilityLevel, ErrorCategory, PipelineState
+from core.compatibility import PipelineSelectionError
+from core.contracts import CompatibilityLevel, ErrorCategory, PipelineConfig, PipelineState
 from core.orchestrator import RunStatus
 from crawler import crawl_rack
 from cskg import (
@@ -127,6 +128,19 @@ class ChatQueryRequest(BaseModel):
 
 class ChatEndpointRequest(ChatQueryRequest):
     include_pase_meta: bool = False
+    pipeline_config: PipelineConfig | None = None
+
+    @field_validator("pipeline_config", mode="before")
+    @classmethod
+    def validate_config(cls, value):
+        if value is None:
+            return None
+        try:
+            return PipelineConfig.model_validate(value)
+        except ValidationError as exc:
+            error = exc.errors()[0]
+            field = ".".join(map(str, error["loc"]))
+            raise HTTPException(400, detail=f"Invalid pipeline_config {field}: {error['msg']}") from exc
 
 
 @app.get("/api/health")
@@ -960,14 +974,17 @@ async def query_workspace_chat_endpoint(payload: ChatEndpointRequest):
     if not payload.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    if not _use_pase_orchestrator():
+    if payload.pipeline_config is None and not _use_pase_orchestrator():
         return await asyncio.to_thread(query_workspace_chat, payload)
 
     state = PipelineState.from_chat_request(payload.model_dump(exclude={"include_pase_meta"}))
     with closing(SearchSession(get_db_connection)) as session:
         factory = get_db_connection if state.mounted_shard_ids or state.mounted_rack_ids else session
         pipeline = build_default_gas2_orchestrator(factory)
-        run = await pipeline.run(state)
+        try:
+            run = await pipeline.run(state)
+        except PipelineSelectionError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
     if run.completion_status == RunStatus.FAILED:
         if run.state.compatibility.level == CompatibilityLevel.BLOCKED:
             raise HTTPException(status_code=400, detail="Invalid pipeline configuration.")

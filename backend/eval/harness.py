@@ -25,6 +25,14 @@ import cskg
 import evolution
 import router
 from ingestion import chunk_text
+from core.contracts import Evidence
+from core.merge import fuse_evidence_lists
+
+ABSTAIN_BELOW = 0.20
+MMR_LAMBDA = 0.70
+RRF_K = 60
+MIN_BRANCH_DEPTH = 80
+PRESETS = {"naive_dense": "exhaustive_dense", "adaptive_cskg_rrf_mmr": "gas2_cskg_rrf_mmr"}
 
 
 def tokens(text):
@@ -207,6 +215,7 @@ class Corpus:
             texts.extend(chunks)
             self.owners.extend([doc.id] * len(chunks))
         self.fingerprints = np.asarray(fingerprints)
+        self.texts = texts
         self.chunks = np.asarray(encode(texts))
         self.terms = [set(tokens(text)) for text in texts]
         self.queries = []
@@ -221,16 +230,71 @@ class Corpus:
         return np.asarray(vectors)
 
 
-def rank_documents(corpus, ids, vector, terms, hybrid):
-    scores = corpus.chunks[ids] @ vector
+def fuse_chunks(corpus, dense, lexical, depth):
+    dense_ids = sorted(dense, key=lambda i: (-dense[i], i))[:depth]
+    matches = [i for i in lexical if lexical[i] > 0]
+    lexical_ids = sorted(matches, key=lambda i: (-lexical[i], i))[:depth]
+    evidence = {}
+    for i in dict.fromkeys(dense_ids + lexical_ids):
+        evidence[i] = Evidence(
+            evidence_id=str(i), chunk_id=str(i), document_id=corpus.owners[i],
+            title_or_url=corpus.owners[i], source_url=None, dia_level="L0",
+            content=corpus.texts[i], score=dense[i],
+        )
+    groups = [[evidence[i] for i in dense_ids], [evidence[i] for i in lexical_ids]]
+    fused = fuse_evidence_lists(groups, rrf_k=RRF_K)
+    return {int(item.chunk_id): item.calibrated_score for item in fused}
+
+
+def diversify(ids, vectors, relevance, weight=MMR_LAMBDA):
+    """Greedy MMR on the best chunk per document, with stable rank tie breaks."""
+    if len(ids) < 2:
+        return ids
+    matrix = vectors[ids]
+    scores = weight * np.array([relevance[i] for i in ids]) / relevance[ids[0]]
+    selected = [ids[0]]
+    scores[0] = -np.inf
+    redundancy = matrix @ matrix[0]
+    while len(selected) < len(ids):
+        index = int(np.argmax(scores - (1 - weight) * redundancy))
+        selected.append(ids[index])
+        scores[index] = -np.inf
+        redundancy = np.maximum(redundancy, matrix @ matrix[index])
+    return selected
+
+
+def rank_candidates(corpus, ids, vector, terms, mode, depth):
+    dense = dict(zip(ids, (corpus.chunks[ids] @ vector).tolist()))
+    if mode == "exhaustive_dense":
+        scores = dense
+    else:
+        lexical = {}
+        for i in ids:
+            lexical[i] = len(terms & corpus.terms[i]) / max(1, len(terms))
+        if mode in ("gas2_cskg_rrf", "gas2_cskg_rrf_mmr"):
+            scores = fuse_chunks(corpus, dense, lexical, depth)
+        else:
+            scores = {i: 0.75 * dense[i] + 0.25 * lexical[i] for i in ids}
+
     best = {}
-    for i, score in zip(ids, scores):
-        if hybrid:
-            lexical = len(terms & corpus.terms[i]) / max(1, len(terms))
-            score = 0.75 * score + 0.25 * lexical
-        doc_id = corpus.owners[i]
-        best[doc_id] = max(best.get(doc_id, -np.inf), score)
-    return sorted(best, key=lambda key: (-best[key], key))
+    for i in scores:
+        owner = corpus.owners[i]
+        if owner not in best or scores[i] > scores[best[owner]]:
+            best[owner] = i
+    if mode in ("gas2_cskg_rrf", "gas2_cskg_rrf_mmr"):
+        ranked = list(best.values())
+    else:
+        ranked = sorted(best.values(), key=lambda i: (-scores[i], corpus.owners[i]))
+    if mode == "gas2_cskg_rrf_mmr":
+        ranked = diversify(ranked, corpus.chunks, scores)
+    # RRF ranks alone offer no absolute confidence signal.
+    confidence = dense[ranked[0]] if ranked else -1.0
+    return [corpus.owners[i] for i in ranked], confidence
+
+
+def rank_documents(corpus, ids, vector, terms, hybrid):
+    mode = "exhaustive_hybrid" if hybrid else "exhaustive_dense"
+    return rank_candidates(corpus, ids, vector, terms, mode, len(ids))[0]
 
 
 class Index:
@@ -250,32 +314,48 @@ class Index:
         domains = [doc.domain for doc in corpus.documents]
         self.ari = metrics.adjusted_rand_index(domains, labels) if all(domains) else None
 
-    def measure(self, mode):
-        samples = []
-        totals = defaultdict(float)
+    def measure(self, mode, cutoffs=()):
+        samples, rankings = [], []
+        positive_scores, negative_scores = [], []
+        shard_hits = 0
+        savings = defaultdict(float)
+        # Keep candidate depth fixed across cutoffs so the sweep measures prefixes.
+        depth = max((MIN_BRANCH_DEPTH, *cutoffs))
         for query, vector, terms in self.corpus.queries:
             start = time.perf_counter_ns()
             if mode.startswith("exhaustive"):
                 selected = list(self.postings)
             else:
-                graph = self.graph if mode == "gas2_plus_cskg" else None
+                graph = None if mode == "gas2_centroid_only" else self.graph
                 selected = route(vector, self.centroids, graph)
             ids = []
             for shard_id in selected:
                 ids.extend(self.postings[shard_id])
-            ranked = rank_documents(self.corpus, ids, vector, terms, mode != "exhaustive_dense")
+            ranked, confidence = rank_candidates(self.corpus, ids, vector, terms, mode, depth)
             samples.append((time.perf_counter_ns() - start) / 1e6)
 
-            relevant = query.relevant_doc_ids
-            totals["recall_at_5"] += metrics.recall_at_k(ranked, relevant, 5)
-            totals["recall_at_10"] += metrics.recall_at_k(ranked, relevant, 10)
-            totals["mrr"] += metrics.mrr(ranked, relevant)
-            totals["ndcg_at_10"] += metrics.ndcg_at_k(ranked, relevant, 10)
-            totals["shard_recall"] += bool(set(relevant).intersection(ranked))
+            if query.answerable:
+                rankings.append((ranked, query.relevant_doc_ids))
+                positive_scores.append(confidence)
+                relevant = set(query.relevant_doc_ids)
+                shard_hits += any(self.corpus.owners[i] in relevant for i in ids)
+            else:
+                negative_scores.append(confidence)
             for key, value in metrics.reduction_percentages(self.counts, selected).items():
-                totals[key] += value
-        result = {key: value / len(samples) for key, value in totals.items()}
-        result.update(ari=self.ari, shard_count=len(self.postings), splits_triggered=self.splits)
+                savings[key] += value
+
+        sweep = metrics.top_k_metrics(rankings, sorted({5, 10, *cutoffs}))
+        count = len(rankings)
+        result = {key: value / len(samples) for key, value in savings.items()}
+        result.update(
+            recall_at_5=sweep["5"]["recall"], recall_at_10=sweep["10"]["recall"],
+            ndcg_at_10=sweep["10"]["ndcg"],
+            mrr=sum(metrics.mrr(*pair) for pair in rankings) / count if count else None,
+            shard_recall=shard_hits / count if count else None,
+            ari=self.ari, shard_count=len(self.postings), splits_triggered=self.splits,
+            top_k_sweep={str(k): sweep[str(k)] for k in cutoffs},
+        )
+        result.update(metrics.abstention_metrics(positive_scores, negative_scores, ABSTAIN_BELOW))
         for key, value in metrics.latency_percentiles(samples).items():
             result[f"latency_{key}_ms"] = value
         return result
@@ -290,27 +370,39 @@ def dataset_digest(documents, queries):
     return digest.hexdigest()
 
 
-def run_evaluation(embedder="deterministic", dataset=None):
+def run_evaluation(embedder="deterministic", dataset=None, top_k_sweep=()):
+    cutoffs = tuple(dict.fromkeys(top_k_sweep))
+    if any(type(k) is not int or k <= 0 for k in cutoffs):
+        raise ValueError("K must be a positive integer")
     documents, queries = dataset if dataset is not None else load_builtin_corpus()
     corpus = Corpus(documents, queries, get_encoder(embedder))
     base = Index(corpus, corpus.fingerprints)
     results = {}
-    for mode in ("exhaustive_dense", "exhaustive_hybrid", "gas2_centroid_only", "gas2_plus_cskg"):
-        results[mode] = base.measure(mode)
+    for mode in (
+        "exhaustive_dense", "exhaustive_hybrid", "gas2_centroid_only", "gas2_plus_cskg",
+        "gas2_cskg_rrf", "gas2_cskg_rrf_mmr",
+    ):
+        results[mode] = base.measure(mode, cutoffs)
+    for name, mode in PRESETS.items():
+        results[name] = results[mode]
     reference = results["gas2_plus_cskg"]
     results["fingerprint_ablation"] = {
         "sf": reference,
-        "chunk_mean": Index(corpus, corpus.chunk_means()).measure("gas2_plus_cskg"),
+        "chunk_mean": Index(corpus, corpus.chunk_means()).measure("gas2_plus_cskg", cutoffs),
     }
     results["threshold_ablation"] = {"adaptive": reference}
     for threshold in (0.42, 0.60):
         index = Index(corpus, corpus.fingerprints, threshold)
-        results["threshold_ablation"][f"fixed_{threshold:.2f}"] = index.measure("gas2_plus_cskg")
+        results["threshold_ablation"][f"fixed_{threshold:.2f}"] = index.measure("gas2_plus_cskg", cutoffs)
     return {
         "embedder": embedder,
         "model": "all-MiniLM-L6-v2" if embedder == "real" else "blake2b-amfs-4-unigram-bigram",
         "dataset_sha256": dataset_digest(documents, queries),
         "documents": len(documents), "queries": len(queries),
+        "unanswerable_queries": sum(not query.answerable for query in queries),
+        "abstain_below_cosine": ABSTAIN_BELOW, "mmr_lambda": MMR_LAMBDA,
+        "rrf_k": RRF_K, "branch_depth": max((MIN_BRANCH_DEPTH, *cutoffs)),
+        "preset_mapping": PRESETS, "top_k_sweep": list(cutoffs),
         "chunks": len(corpus.chunks), "results": results,
         "lexical": "unique query token coverage (in-memory approximation of ts_rank)",
     }

@@ -22,6 +22,10 @@ class Query:
     relevant_doc_ids: tuple[str, ...]
     primary_domain: str = ""
 
+    @property
+    def answerable(self):
+        return bool(self.relevant_doc_ids)
+
 
 # Interleaved field reports exercise split handling under a common project name.
 FIELD_REPORTS = [
@@ -203,6 +207,13 @@ def load_builtin_corpus():
         queries.append(Query(f"q{i}", question, relevant, domain_by_id[relevant[0]]))
     queries.append(Query("bay", "How were seagrass and coral habitats mapped in Delta Bay?",
                          ("bay-0", "bay-4"), "Marine Ecology"))
+    queries.extend([
+        Query("ood-astronomy", "Which exoplanets orbit the star TRAPPIST-1?", (), "Astronomy"),
+        Query("ood-music", "Who composed the opera The Magic Flute?", (), "Music"),
+        Query("ood-geology", "When did Mount Vesuvius last erupt?", (), "Geology"),
+        Query("unknown-ship", "What was the registration number of the Delta Bay research vessel?", (), "Marine Ecology"),
+        Query("unknown-ecg", "Which manufacturer supplied the wearable ECG gateway?", (), "Cardiology"),
+    ])
     return documents, queries
 
 
@@ -239,8 +250,10 @@ def load_jsonl_dataset(path):
         key = str(key)
         if row.get("type") == "query" or "query" in row or "relevant_doc_ids" in row:
             ids = row.get("relevant_doc_ids")
-            if not isinstance(ids, list) or not ids:
+            if not isinstance(ids, list):
                 raise ValueError(f"Missing judgments for {key}")
+            if row.get("answerable", bool(ids)) is not bool(ids):
+                raise ValueError(f"Inconsistent answerability for {key}")
             queries.append(Query(key, text, tuple(map(str, ids)), row.get("primary_domain", "")))
         else:
             domain = row.get("domain") or row.get("metadata", {}).get("domain", "")

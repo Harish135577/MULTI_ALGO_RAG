@@ -36,3 +36,27 @@ Shard recall counts queries with at least one relevant document in the search
 space before ranking. Reduction percentages average the fraction skipped per query.
 Latency includes routing, candidate scoring and ranking, excluding embedding,
 index construction and metrics. Timing varies across runs.
+
+## Ranking sweeps and abstention
+
+```sh
+backend/venv/bin/python -m backend.eval.run_eval --embedder deterministic \
+  --top-k-sweep 3,5,10,20 --output report.json \
+  --export-csv results.csv --export-latex results.tex
+```
+
+RRF uses the production fusion function with k=60 on dense and positive lexical
+matches. Each branch takes up to max(80, largest requested K) chunks. MMR uses
+70% relevance relative to the best fused score and subtracts 30% maximum cosine
+similarity to already selected documents. The naive and adaptive preset rows
+reuse the exhaustive dense and routed CSKG + RRF + MMR measurements respectively.
+
+Every cutoff uses a prefix of the same ranking. Precision divides by K even
+when fewer documents are returned. Sweep MRR counts a first hit beyond K as
+zero. Summary MRR uses the entire returned ranking.
+
+In mixed JSONL, set `relevant_doc_ids` to an empty list only for known
+unanswerable queries. Ranking metrics and shard recall use answerable queries
+only. Cost measurements include both groups. The abstention detector flags
+an empty ranking or a top result with dense cosine below 0.20. This heuristic
+is evaluated separately and does not filter the rankings.

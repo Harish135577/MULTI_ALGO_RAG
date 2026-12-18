@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
@@ -219,6 +219,20 @@ class StageToggleConfig(_Contract):
         return cls(**flags)
 
 
+class PipelineConfig(_Contract):
+    version: int = Field(default=1, ge=1, le=1)
+    preset: Literal["naive", "adaptive", "modular", "agentic"] | None = None
+    stage_mask: int = Field(ge=0, le=31)
+    selected_algorithms: dict[str, list[str]] = Field(default_factory=dict)
+
+    def metadata(self) -> dict:
+        canonical = self.model_dump()
+        canonical["selected_algorithms"] = {
+            stage: sorted(set(ids)) for stage, ids in self.selected_algorithms.items()
+        }
+        return {**canonical, "config_hash": _digest(canonical)}
+
+
 class _RoutedShard(_Contract):
     shard_id: str
     title: str
@@ -258,7 +272,7 @@ class Gas2Trace(_Contract):
 
 _BOUNDARY = frozenset({
     "request_id", "schema_version", "original_query", "mounted_rack_ids",
-    "mounted_shard_ids", "model", "online", "top_k",
+    "mounted_shard_ids", "model", "online", "top_k", "pipeline_config",
 })
 
 
@@ -272,6 +286,7 @@ class PipelineState(_Contract):
     online: bool = False
     top_k: int = 5
     state_version: int = Field(default=0, ge=0)
+    pipeline_config: PipelineConfig | None = None
     toggles: StageToggleConfig = StageToggleConfig()
     query_variants: tuple[QueryVariant, ...] = ()
     routing: RoutingDecision = RoutingDecision()
@@ -290,7 +305,7 @@ class PipelineState(_Contract):
         query = data.pop("query")
         if not isinstance(query, str) or not query.strip():
             raise ContractViolationError("Query cannot be empty.")
-        if data.keys() - {"rack_ids", "shard_ids", "model", "online", "top_k"}:
+        if data.keys() - {"rack_ids", "shard_ids", "model", "online", "top_k", "pipeline_config"}:
             raise ContractViolationError("Unexpected chat request fields")
         return cls(
             original_query=query.strip(),
@@ -362,6 +377,8 @@ class PipelineState(_Contract):
                 "state_version": self.state_version,
                 "trace": [event.model_dump(mode="json") for event in self.trace],
             }
+            if self.pipeline_config is not None:
+                response["pase_meta"].update(self.pipeline_config.metadata())
         return response
 
 

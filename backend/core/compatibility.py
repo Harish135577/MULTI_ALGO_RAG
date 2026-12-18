@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -9,6 +10,7 @@ from core.contracts import (
     CompatibilityIssue,
     CompatibilityLevel,
     CompatibilityReport,
+    PipelineConfig,
     ScoreType,
     StageId,
     StageToggleConfig,
@@ -21,6 +23,7 @@ class AlgorithmDescriptor(BaseModel):
     algorithm_id: str = Field(min_length=1)
     stage: StageId
     display_name: str = Field(min_length=1)
+    status: Literal["live", "planned"] = "planned"
     mutates_working_query: bool = False
     requires_original_query_intent: bool = False
     produced_score_type: ScoreType | None = None
@@ -38,7 +41,9 @@ _DEFAULT_SELECTIONS = {
 
 def _descriptor(algorithm_id: str, stage: StageId, name: str, **flags) -> AlgorithmDescriptor:
     return AlgorithmDescriptor(
-        algorithm_id=algorithm_id, stage=stage, display_name=name, **flags
+        algorithm_id=algorithm_id, stage=stage, display_name=name,
+        status="live" if algorithm_id in _DEFAULT_SELECTIONS.get(stage, ()) else "planned",
+        **flags,
     )
 
 
@@ -52,21 +57,51 @@ _ALGORITHMS = (
     _descriptor("offline_llm_synthesis", StageId.SYNTHESIS, "Offline LLM synthesis"),
     _descriptor("hyde", StageId.QUERY, "HyDE", mutates_working_query=True),
     _descriptor("multi_query", StageId.QUERY, "Multi-query", mutates_working_query=True),
+    _descriptor("step_back", StageId.QUERY, "Step-back prompting", mutates_working_query=True),
     _descriptor("intent_classifier", StageId.ROUTING, "Intent classifier",
                 requires_original_query_intent=True),
     _descriptor("metadata_router", StageId.ROUTING, "Metadata router"),
     _descriptor("dense_vector", StageId.RETRIEVAL, "Dense vector",
                 produced_score_type=ScoreType.COSINE_SIMILARITY),
+    _descriptor("lexical_fts", StageId.RETRIEVAL, "Lexical full-text search"),
     _descriptor("bm25", StageId.RETRIEVAL, "BM25", produced_score_type=ScoreType.BM25),
+    _descriptor("cohere_rerank", StageId.RERANKING, "Cohere rerank", produced_score_type=ScoreType.RERANK),
     _descriptor("cross_encoder", StageId.RERANKING, "Cross-encoder",
                 produced_score_type=ScoreType.RERANK),
     _descriptor("mmr", StageId.RERANKING, "Maximal marginal relevance", can_drop_evidence=True),
     _descriptor("deduplication", StageId.RERANKING, "Deduplication", can_drop_evidence=True),
+    _descriptor("crag", StageId.SYNTHESIS, "Corrective RAG"),
+    _descriptor("self_rag", StageId.SYNTHESIS, "Self-RAG"),
     _descriptor("self_critique", StageId.SYNTHESIS, "Self-critique", rewrites_grounded_claims=True),
     _descriptor("citation_grounding", StageId.SYNTHESIS, "Citation grounding"),
 )
 
 DEFAULT_ALGORITHM_REGISTRY = MappingProxyType({item.algorithm_id: item for item in _ALGORITHMS})
+
+
+class PipelineSelectionError(ValueError):
+    """A submitted algorithm selection cannot run on the current backend."""
+
+
+def configured_toggles(config: PipelineConfig) -> StageToggleConfig:
+    """Validate every submitted selection, including those on bypassed stages."""
+    flags = StageToggleConfig.from_bitmask(config.stage_mask)
+    selections = {}
+    for name, ids in config.selected_algorithms.items():
+        try:
+            stage = StageId(name)
+        except ValueError:
+            raise PipelineSelectionError(f"Unknown pipeline stage: {name}") from None
+        for key in ids:
+            descriptor = DEFAULT_ALGORITHM_REGISTRY.get(key)
+            if descriptor is None:
+                raise PipelineSelectionError(f"Unknown algorithm: {key}")
+            if descriptor.stage != stage:
+                raise PipelineSelectionError(f"{key} belongs to {descriptor.stage.value}, not {name}")
+            if descriptor.status != "live":
+                raise PipelineSelectionError(f"{key} is planned and cannot run yet")
+        selections[stage] = tuple(sorted(set(ids)))
+    return flags.model_copy(update={"selected_algorithms": selections})
 
 
 def _adapter_issues(active: Mapping[StageId, list[AlgorithmDescriptor]]) -> list[CompatibilityIssue]:

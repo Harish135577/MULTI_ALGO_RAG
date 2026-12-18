@@ -1,88 +1,128 @@
-export const presets = ["Naïve", "Agentic", "Adaptive", "Modular"] as const;
-export type Preset = typeof presets[number];
-
 export const stages = [
   {
-    id: 1,
-    name: "Query Transformation",
-    purpose: "Reframe the question before searching for evidence.",
+    id: "query", bit: 1, name: "Query Transformation",
+    purpose: "Pass the original question through unchanged. Rewriting is planned.",
     algorithms: [
-      ["HyDE", "Draft a hypothetical answer to guide similarity search."],
-      ["Multi-Query Rewriting", "Search with several phrasings of the same question."],
-      ["Step-Back Prompting", "Broaden the question to find relevant background concepts."],
+      { id: "hyde", label: "HyDE", status: "planned" },
+      { id: "multi_query", label: "Multi-Query Rewriting", status: "planned" },
+      { id: "step_back", label: "Step-Back Prompting", status: "planned" },
     ],
   },
   {
-    id: 2,
-    name: "Intent & Metadata Routing",
-    purpose: "Choose where to search based on the request.",
+    id: "routing", bit: 2, name: "Intent & Metadata Routing",
+    purpose: "Plan global search using shard centroids and graph neighbors. Mounted sources take precedence.",
     algorithms: [
-      ["Metadata Hard-Gate", "Restrict the search to sources matching metadata filters."],
-      ["Semantic Router", "Route the query by its meaning and intent."],
+      { id: "gas2_shard_router", label: "GAS² shard router", status: "live" },
+      { id: "cskg_expansion", label: "CSKG one-hop expansion", status: "live" },
+      { id: "metadata_router", label: "Metadata Hard-Gate", status: "planned" },
+      { id: "intent_classifier", label: "Intent classifier", status: "planned" },
     ],
   },
   {
-    id: 3,
-    name: "Core Retrieval Engine",
-    purpose: "Find candidate passages across the chosen sources.",
+    id: "retrieval", bit: 4, name: "Core Retrieval Engine",
+    purpose: "Search for passages with dense and lexical retrieval, combined by reciprocal rank fusion.",
     algorithms: [
-      ["Offline k-NN", "Find nearest neighbors in a local index."],
-      ["Dense Vector", "Match passages by embedding similarity."],
-      ["BM25", "Rank documents by query terms and their frequency."],
-      ["GraphRAG", "Follow relationships between entities to gather context."],
+      { id: "gas2_retrieval", label: "GAS² hybrid retrieval", status: "live" },
+      { id: "dense_vector", label: "Dense vector only", status: "planned" },
+      { id: "lexical_fts", label: "Lexical full-text search only", status: "planned" },
+      { id: "bm25", label: "BM25", status: "planned" },
     ],
   },
   {
-    id: 4,
-    name: "Post-Retrieval Optimization",
-    purpose: "Refine the order of evidence before generation.",
+    id: "reranking", bit: 8, name: "Post-Retrieval Optimization",
+    purpose: "Check selected evidence IDs and retain a passage if the selection loses all available evidence.",
     algorithms: [
-      ["Cohere Rerank", "Reorder passages by their relevance to the question."],
-      ["Reciprocal Rank Fusion (RRF)", "Combine result lists using each passage’s rank."],
+      { id: "deduplication", label: "Deduplication", status: "planned" },
+      { id: "mmr", label: "Maximal marginal relevance", status: "planned" },
+      { id: "cross_encoder", label: "Cross-encoder", status: "planned" },
+      { id: "cohere_rerank", label: "Cohere Rerank", status: "planned" },
     ],
   },
   {
-    id: 5,
-    name: "Evaluation & Synthesis",
-    purpose: "Compose and evaluate an answer using retrieved evidence.",
+    id: "synthesis", bit: 16, name: "Evaluation & Synthesis",
+    purpose: "Generate an answer from retrieved evidence. Turn this stage off to return sources only.",
     algorithms: [
-      ["Standard Generation", "Generate a response directly from the available context."],
-      ["CRAG (Corrective)", "Assess retrieval quality and seek corrections for weak evidence."],
-      ["Self-RAG Loop", "Reflect on the draft and retrieve more context as needed."],
+      { id: "offline_llm_synthesis", label: "Standard generation · Local Ollama", status: "live" },
+      { id: "citation_grounding", label: "Citation grounding", status: "planned" },
+      { id: "self_critique", label: "Self-critique", status: "planned" },
+      { id: "crag", label: "Corrective RAG", status: "planned" },
+      { id: "self_rag", label: "Self-RAG loop", status: "planned" },
     ],
   },
 ] as const;
 
 export type Stage = typeof stages[number];
-export type Selections = Record<Stage["id"], readonly string[]>;
+export type StageId = Stage["id"];
+type Algorithm = Stage["algorithms"][number];
+type LiveId = Extract<Algorithm, { status: "live" }>["id"];
+type Selections = Partial<Record<StageId, readonly LiveId[]>>;
 
-// Presets change editability while sharing the same initial selections.
-export const defaults: Selections = {
-  1: [],
-  2: ["Metadata Hard-Gate"],
-  3: ["Offline k-NN"],
-  4: [],
-  5: ["Standard Generation"],
-};
+const routing = ["gas2_shard_router", "cskg_expansion"] as const;
+const retrieval = ["gas2_retrieval"] as const;
+const synthesis = ["offline_llm_synthesis"] as const;
 
-export function enabled(stage: Stage, preset: Preset) {
-  return preset === "Adaptive" || preset === "Modular" || stage.id === 3 || stage.id === 5;
+export const presets = {
+  naive: { label: "Naïve", stageMask: 20, selectedAlgorithms: { retrieval, synthesis } },
+  adaptive: { label: "Adaptive", stageMask: 22, selectedAlgorithms: { routing, retrieval, synthesis } },
+  modular: { label: "Modular", stageMask: 31, selectedAlgorithms: { routing, retrieval, synthesis } },
+  agentic: { label: "Agentic", stageMask: 30, selectedAlgorithms: { routing, retrieval, synthesis } },
+} as const satisfies Record<string, { label: string; stageMask: number; selectedAlgorithms: Selections }>;
+
+export type Preset = keyof typeof presets;
+export const presetIds = Object.keys(presets) as Preset[];
+
+export interface PipelineConfig {
+  version: 1;
+  preset: Preset | null;
+  stage_mask: number;
+  selected_algorithms: Selections;
 }
 
-export function locked(preset: Preset, algorithm: string) {
-  return preset === "Agentic" && algorithm === "Standard Generation";
+export function presetConfig(preset: Preset): PipelineConfig {
+  const { stageMask, selectedAlgorithms } = presets[preset];
+  return { version: 1, preset, stage_mask: stageMask, selected_algorithms: selectedAlgorithms };
 }
 
-export function stageDefaults(stage: Stage, preset: Preset, current: readonly string[]) {
-  const names: string[] = [];
-  for (const [name] of stage.algorithms) {
-    const source = locked(preset, name) ? current : defaults[stage.id];
-    if (source.includes(name)) names.push(name);
+export function customConfig(mask: number): PipelineConfig {
+  const selected: Selections = {};
+  for (const stage of stages) {
+    if (!(mask & stage.bit)) continue;
+    const ids: LiveId[] = [];
+    for (const algorithm of stage.algorithms) {
+      if (algorithm.status === "live") ids.push(algorithm.id);
+    }
+    if (ids.length) selected[stage.id] = ids;
   }
-  return names;
+  return { version: 1, preset: null, stage_mask: mask, selected_algorithms: selected };
 }
 
-export function modified(stage: Stage, current: readonly string[]) {
-  const initial = defaults[stage.id];
-  return initial.length !== current.length || initial.some((name) => !current.includes(name));
+export const defaults = presetConfig("modular");
+export const storageKey = "workspace.pipeline.v1";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function loadPipelineConfig(): PipelineConfig {
+  try {
+    const saved: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
+    if (!isRecord(saved) || saved.version !== 1) return defaults;
+    const { preset, stage_mask: mask, selected_algorithms: selections } = saved;
+    if (typeof mask !== "number" || !Number.isInteger(mask) || mask < 0 || mask > 31) return defaults;
+    const id = presetIds.find((key) => key === preset);
+    if (preset !== null && !id) return defaults;
+    const config = id ? presetConfig(id) : customConfig(mask);
+    if (mask !== config.stage_mask || !isRecord(selections)) return defaults;
+    const expected = Object.entries(config.selected_algorithms);
+    if (Object.keys(selections).length !== expected.length) return defaults;
+    for (const [stage, ids] of expected) {
+      const stored = selections[stage];
+      if (!Array.isArray(stored) || stored.length !== ids.length || !ids.every((key) => stored.includes(key))) {
+        return defaults;
+      }
+    }
+    return config;
+  } catch {
+    return defaults;
+  }
 }

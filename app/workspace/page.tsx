@@ -2,6 +2,7 @@
 
 import { Suspense, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { loadPipelineConfig, storageKey, type PipelineConfig } from "@/components/pipeline/stages";
 import PipelineCanvas from "@/components/PipelineCanvas";
 import { ChatComposer } from "@/components/workspace/ChatComposer";
 import { ChatEmptyState } from "@/components/workspace/ChatEmptyState";
@@ -21,8 +22,19 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
   const [draft, setDraft] = useState("");
   const [session, setSession] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
-  const chat = useChat();
+  const [pipelineConfig, setPipelineConfig] = useState(loadPipelineConfig);
+  const chat = useChat(pipelineConfig);
   const { sources, mode, library, shardIds, rackIds, remove } = useSources(initialShards, scrapingOnly);
+
+  function applyPipeline(config: PipelineConfig) {
+    setPipelineConfig(config);
+    try {
+      sessionStorage.setItem(storageKey, JSON.stringify(config));
+    } catch {
+      // Private browsing may only allow in-memory settings.
+    }
+    setPanel(null);
+  }
 
   function openLibrary() {
     library.actions.setNotice("");
@@ -65,7 +77,7 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
         <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 sm:px-6">
           {chat.turns.length ? (
             <ChatMessageList turns={chat.turns} sending={chat.sending}
-              onRetry={(index) => chat.send(chat.turns[index].request, index)} />
+              onRetry={chat.retry} />
           ) : (
             <ChatEmptyState mode={mode} sources={sources} onManage={openLibrary} onPrompt={(text) => {
               setDraft(text);
@@ -84,7 +96,7 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
       {panel === "library" && (
         <ScrapingLibraryModal onClose={() => setPanel(null)} library={library} />
       )}
-      {panel === "pipeline" && <PipelineCanvas onClose={() => setPanel(null)} />}
+      {panel === "pipeline" && <PipelineCanvas applied={pipelineConfig} onApply={applyPipeline} onClose={() => setPanel(null)} />}
     </div>
   );
 }
