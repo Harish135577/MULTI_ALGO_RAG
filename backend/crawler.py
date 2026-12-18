@@ -455,12 +455,13 @@ async def crawl_rack(conn, rack_id: str, max_pages_safety: int = 40) -> dict:
             '''
             UPDATE scraping_racks
             SET "usedBytes" = %s,
+                "dataUsedMb" = %s,
                 "pagesIndexed" = "pagesIndexed" + %s,
                 "lastCrawledAt" = %s,
                 "updatedAt" = %s
             WHERE id = %s;
             ''',
-            (used_bytes, pages_indexed, now, now, rack_id),
+            (used_bytes, used_bytes / (1024 * 1024), pages_indexed, now, now, rack_id),
         )
         if micro_centroids:
             cur.execute('DELETE FROM rack_centroids WHERE "rackId" = %s;', (rack_id,))

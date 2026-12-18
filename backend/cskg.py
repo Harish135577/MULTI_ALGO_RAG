@@ -13,23 +13,23 @@ def ensure_cskg_tables(cur) -> None:
     cur.execute(
         '''
         CREATE TABLE IF NOT EXISTS shard_entities (
-            shard_id TEXT NOT NULL,
+            "shardId" TEXT NOT NULL REFERENCES knowledge_shards(id) ON DELETE CASCADE,
             entity TEXT NOT NULL,
             frequency INTEGER NOT NULL DEFAULT 1,
-            PRIMARY KEY (shard_id, entity)
+            PRIMARY KEY ("shardId", entity)
         );
         '''
     )
     cur.execute(
         '''
         CREATE TABLE IF NOT EXISTS shard_edges (
-            source_shard_id TEXT NOT NULL,
-            target_shard_id TEXT NOT NULL,
+            "sourceShardId" TEXT NOT NULL REFERENCES knowledge_shards(id) ON DELETE CASCADE,
+            "targetShardId" TEXT NOT NULL REFERENCES knowledge_shards(id) ON DELETE CASCADE,
             relation_type TEXT NOT NULL,
             weight DOUBLE PRECISION NOT NULL,
             shared_entities TEXT NOT NULL DEFAULT '',
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            PRIMARY KEY (source_shard_id, target_shard_id)
+            PRIMARY KEY ("sourceShardId", "targetShardId")
         );
         '''
     )
@@ -50,9 +50,9 @@ def register_shard_entities(cur, shard_id: str, entities: List[str]) -> None:
     for entity in cleaned_entities:
         cur.execute(
             '''
-            INSERT INTO shard_entities (shard_id, entity, frequency)
+            INSERT INTO shard_entities ("shardId", entity, frequency)
             VALUES (%s, %s, 1)
-            ON CONFLICT (shard_id, entity)
+            ON CONFLICT ("shardId", entity)
             DO UPDATE SET frequency = shard_entities.frequency + 1;
             ''',
             (shard_id, entity),
@@ -68,7 +68,7 @@ def _cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
 
 def _get_shard_entity_map(cur) -> Dict[str, Set[str]]:
     """Loads lowercase entity sets grouped by shard_id."""
-    cur.execute("SELECT shard_id, entity FROM shard_entities;")
+    cur.execute('SELECT "shardId" AS shard_id, entity FROM shard_entities;')
     entity_map: Dict[str, Set[str]] = {}
     for row in cur.fetchall():
         sid = row["shard_id"]
@@ -137,9 +137,9 @@ def update_cskg_edges_for_shard(cur, shard_id: str) -> List[Dict]:
             cur.execute(
                 '''
                 INSERT INTO shard_edges
-                (source_shard_id, target_shard_id, relation_type, weight, shared_entities, updated_at)
+                ("sourceShardId", "targetShardId", relation_type, weight, shared_entities, updated_at)
                 VALUES (%s, %s, %s, %s, %s, NOW())
-                ON CONFLICT (source_shard_id, target_shard_id)
+                ON CONFLICT ("sourceShardId", "targetShardId")
                 DO UPDATE SET
                     relation_type = EXCLUDED.relation_type,
                     weight = EXCLUDED.weight,
@@ -181,16 +181,16 @@ def get_one_hop_neighbors(
     cur.execute(
         '''
         SELECT
-            e.source_shard_id,
-            e.target_shard_id,
+            e."sourceShardId" AS source_shard_id,
+            e."targetShardId" AS target_shard_id,
             s.title AS target_title,
             e.relation_type,
             e.weight,
             e.shared_entities
         FROM shard_edges e
-        JOIN knowledge_shards s ON s.id = e.target_shard_id
-        WHERE e.source_shard_id = ANY(%s)
-          AND NOT (e.target_shard_id = ANY(%s))
+        JOIN knowledge_shards s ON s.id = e."targetShardId"
+        WHERE e."sourceShardId" = ANY(%s)
+          AND NOT (e."targetShardId" = ANY(%s))
           AND s."isEncrypted" = false
           AND e.weight >= %s
         ORDER BY e.weight DESC
@@ -239,18 +239,18 @@ def get_full_cskg(cur) -> Dict:
     cur.execute(
         '''
         SELECT
-            e.source_shard_id,
+            e."sourceShardId" AS source_shard_id,
             s1.title AS source_title,
-            e.target_shard_id,
+            e."targetShardId" AS target_shard_id,
             s2.title AS target_title,
             e.relation_type,
             e.weight,
             e.shared_entities,
             e.updated_at
         FROM shard_edges e
-        JOIN knowledge_shards s1 ON s1.id = e.source_shard_id
-        JOIN knowledge_shards s2 ON s2.id = e.target_shard_id
-        WHERE e.source_shard_id < e.target_shard_id
+        JOIN knowledge_shards s1 ON s1.id = e."sourceShardId"
+        JOIN knowledge_shards s2 ON s2.id = e."targetShardId"
+        WHERE e."sourceShardId" < e."targetShardId"
         ORDER BY e.weight DESC;
         '''
     )

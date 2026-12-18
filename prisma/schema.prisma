@@ -1,6 +1,6 @@
 generator client {
   provider        = "prisma-client-js"
-  previewFeatures = ["postgresqlExtensions"]
+  previewFeatures = ["postgresqlExtensions", "partialIndexes"]
 }
 
 datasource db {
@@ -17,43 +17,147 @@ model KnowledgeShard {
   syncStatus  String                      @default("Synced")
   isEncrypted Boolean                     @default(false)
   centroid    Unsupported("vector(384)")?
-  createdAt   DateTime                    @default(now())
-  updatedAt   DateTime                    @updatedAt
+  resultant   Unsupported("vector(384)")?
+  simCount    Int                         @default(0)
+  simMean     Float                       @default(0)
+  simM2       Float                       @default(0)
+  createdAt   DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime                    @default(now()) @updatedAt @db.Timestamptz(6)
   documents   Document[]
+  chunks      DocumentChunk[]
+  entities    ShardEntity[]
+  outgoing    ShardEdge[]                 @relation("Source")
+  incoming    ShardEdge[]                 @relation("Target")
 
   @@map("knowledge_shards")
 }
 
 model Document {
-  id                String          @id @default(uuid())
+  id                String                      @id @default(uuid())
   shardId           String
   filename          String
   fileType          String
-  fileSize          Int
+  fileSize          BigInt                      @default(0)
   contentHash       String?
-  routingConfidence Float?
-  routingStatus     String          @default("MANUAL") // MANUAL, AUTO_ROUTED, AUTO_CREATED_SHARD, NEEDS_REVIEW
-  status            String          @default("QUEUED") // QUEUED, PARSING, SYNCED, FAILED
-  createdAt         DateTime        @default(now())
-  shard             KnowledgeShard  @relation(fields: [shardId], references: [id], onDelete: Cascade)
+  docVector         Unsupported("vector(384)")?
+  routingConfidence Float                       @default(1)
+  routingStatus     String                      @default("MANUAL")
+  diaLevel          String                      @default("L0")
+  status            String                      @default("SYNCED")
+  createdAt         DateTime                    @default(now()) @db.Timestamptz(6)
+  shard             KnowledgeShard              @relation(fields: [shardId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   chunks            DocumentChunk[]
 
-  @@index([shardId])
-  @@index([contentHash])
+  @@unique([shardId, contentHash], map: "idx_documents_shard_hash", where: { contentHash: { not: null } })
+  @@index([shardId], map: "idx_documents_shard")
+  @@index([contentHash], map: "idx_documents_hash")
   @@map("documents")
 }
 
-model DocumentChunk {
-  id         String                      @id @default(uuid())
-  documentId String
-  shardId    String
-  chunkIndex Int
-  content    String
-  embedding  Unsupported("vector(384)")?
-  createdAt  DateTime                    @default(now())
-  document   Document                    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+model ScrapingRack {
+  id            String          @id
+  name          String
+  url           String
+  status        String          @default("Active")
+  maxDataMb     Float           @default(500)
+  maxFileSizeMb Float           @default(10)
+  outputFormat  String          @default("Markdown (.md)")
+  pagesIndexed  Int             @default(0)
+  usedBytes     BigInt          @default(0)
+  dataUsedMb    Float           @default(0)
+  lastCrawledAt DateTime?       @db.Timestamptz(6)
+  createdAt     DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime        @default(now()) @db.Timestamptz(6)
+  chunks        DocumentChunk[]
+  centroids     RackCentroid[]
 
-  @@index([shardId])
-  @@index([documentId])
+  @@map("scraping_racks")
+}
+
+model RackCentroid {
+  id        String                     @id
+  rackId    String
+  centroid  Unsupported("vector(384)")
+  createdAt DateTime                   @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime                   @default(now()) @db.Timestamptz(6)
+  rack      ScrapingRack               @relation(fields: [rackId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([rackId], map: "idx_centroids_rack")
+  @@map("rack_centroids")
+}
+
+// PostgreSQL manages the owner CHECK and full-text expression index.
+model DocumentChunk {
+  id          String                      @id @default(uuid())
+  documentId  String?
+  shardId     String?
+  rackId      String?
+  chunkIndex  Int                         @default(0)
+  contentHash String?
+  content     String
+  embedding   Unsupported("vector(384)")?
+  metadata    Json?                       @default("{}") @db.JsonB
+  createdAt   DateTime                    @default(now()) @db.Timestamptz(6)
+  document    Document?                   @relation(fields: [documentId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  shard       KnowledgeShard?             @relation(fields: [shardId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  rack        ScrapingRack?               @relation(fields: [rackId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([shardId], map: "idx_chunks_shard")
+  @@index([documentId], map: "idx_chunks_doc")
+  @@index([rackId], map: "idx_chunks_rack")
+  @@index([contentHash], map: "idx_chunks_hash")
   @@map("document_chunks")
+}
+
+model TelemetryLog {
+  id             String   @id
+  eventType      String   @map("event_type")
+  filename       String
+  diaLevel       String   @map("dia_level")
+  extractionPath String   @map("extraction_path")
+  ocrPages       Int      @default(0) @map("ocr_pages")
+  diaMs          Float    @default(0) @map("dia_ms")
+  extractionMs   Float    @default(0) @map("extraction_ms")
+  routingMs      Float    @default(0) @map("routing_ms")
+  chunksCreated  Int      @default(0) @map("chunks_created")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("telemetry_logs")
+}
+
+model QuarantineQueue {
+  id        String   @id
+  filename  String
+  fileType  String
+  fileSize  BigInt   @default(0)
+  diaLevel  String   @default("L4")
+  reason    String
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@map("quarantine_queue")
+}
+
+model ShardEntity {
+  shardId   String
+  entity    String
+  frequency Int            @default(1)
+  shard     KnowledgeShard @relation(fields: [shardId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([shardId, entity])
+  @@map("shard_entities")
+}
+
+model ShardEdge {
+  sourceShardId  String
+  targetShardId  String
+  relationType   String         @map("relation_type")
+  weight         Float
+  sharedEntities String         @default("") @map("shared_entities")
+  updatedAt      DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  source         KnowledgeShard @relation("Source", fields: [sourceShardId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  target         KnowledgeShard @relation("Target", fields: [targetShardId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([sourceShardId, targetShardId])
+  @@index([sourceShardId, weight(sort: Desc)], map: "idx_edges_source_weight")
+  @@map("shard_edges")
 }
