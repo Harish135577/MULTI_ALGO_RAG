@@ -221,7 +221,10 @@ def make_retrieval_handler(conn_factory: ConnectionFactory | SearchSession) -> S
     return retrieve
 
 
-def _synthesize(state: PipelineState) -> AnswerObject:
+def _synthesize(
+    state: PipelineState, provider: str | None, base_url: str | None, api_key: str | None,
+) -> AnswerObject:
+    import llm_engine
     import retrieval
 
     ledger = {item.evidence_id: item for item in state.evidence_ledger}
@@ -229,16 +232,23 @@ def _synthesize(state: PipelineState) -> AnswerObject:
     for key in state.selected_context_ids:
         chunks.append(ledger[key].model_dump(include=_CHUNK_FIELDS))
     detailed = vars(retrieval).get("synthesize_grounded_answer_detailed")
-    if detailed is None:
+    if state.online or provider == "ollama":
+        result = llm_engine.synthesize_grounded_answer_detailed(
+            state.original_query, chunks, model=state.model, online=state.online,
+            provider=provider, base_url=base_url, api_key=api_key,
+        )
+    elif detailed is not None:
+        result = detailed(state.original_query, chunks, model=state.model, online=False)
+    else:
         text = retrieval.synthesize_grounded_answer(
             state.original_query, chunks, model=state.model, online=state.online
         )
         return AnswerObject(text=text)
 
-    result = detailed(state.original_query, chunks, model=state.model, online=state.online)
     snippets = result["used_fallback"] and not result["model_used"]
     return AnswerObject(
         text=result["answer"],
+        provider=result.get("provider"),
         status=CompletionStatus.PARTIAL if snippets else CompletionStatus.COMPLETE,
         fallback_used=result["used_fallback"],
         fallback_reason=result["fallback_reason"],
@@ -276,11 +286,13 @@ def verify_citations(state: PipelineState, text: str) -> CitationGrounding:
     )
 
 
-def make_synthesis_handler() -> StageHandler:
+def make_synthesis_handler(
+    *, provider: str | None = None, base_url: str | None = None, api_key: str | None = None,
+) -> StageHandler:
     async def synthesize(
         state: PipelineState, active_algorithms: tuple[str, ...], required_adapters: tuple[str, ...],
     ) -> StageExecutionResult:
-        answer = await asyncio.to_thread(_synthesize, state)
+        answer = await asyncio.to_thread(_synthesize, state, provider, base_url, api_key)
         updates: dict[str, Any] = {"answer": answer}
         if "citation_grounding" in active_algorithms:
             updates["citation_grounding"] = verify_citations(state, answer.text)
@@ -313,11 +325,14 @@ async def _guard_context(
     return StageExecutionResult({"selected_context_ids": ids})
 
 
-def build_default_gas2_orchestrator(conn_factory: ConnectionFactory | SearchSession) -> PipelineOrchestrator:
+def build_default_gas2_orchestrator(
+    conn_factory: ConnectionFactory | SearchSession,
+    *, provider: str | None = None, base_url: str | None = None, api_key: str | None = None,
+) -> PipelineOrchestrator:
     return PipelineOrchestrator({
         StageId.QUERY: _keep_query,
         StageId.ROUTING: make_routing_handler(conn_factory),
         StageId.RETRIEVAL: make_retrieval_handler(conn_factory),
         StageId.RERANKING: _guard_context,
-        StageId.SYNTHESIS: make_synthesis_handler(),
+        StageId.SYNTHESIS: make_synthesis_handler(provider=provider, base_url=base_url, api_key=api_key),
     })

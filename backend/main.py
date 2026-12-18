@@ -15,10 +15,12 @@ from typing import List, Optional
 import numpy as np
 import psycopg2
 from psycopg2.extras import RealDictCursor, execute_values
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ValidationError, field_validator
+
+import llm_engine
 
 from analyzer import QuarantineError
 from core.adapters import SearchSession, build_default_gas2_orchestrator
@@ -123,6 +125,8 @@ class ChatQueryRequest(BaseModel):
     shard_ids: List[str] = []
     model: str = "llama3-8b"
     online: bool = False
+    llm_provider: str | None = None
+    llm_base_url: str | None = None
     top_k: int = 5
 
 
@@ -933,7 +937,48 @@ def _use_pase_orchestrator() -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def query_workspace_chat(payload: ChatQueryRequest):
+class ProviderRequest(BaseModel):
+    provider: str
+    base_url: str | None = None
+
+
+class ProviderProbe(ProviderRequest):
+    model: str
+
+
+@app.get("/api/llm/providers")
+def llm_providers():
+    return {"providers": llm_engine.provider_presets()}
+
+
+@app.post("/api/llm/models")
+def llm_models(
+    payload: ProviderRequest,
+    api_key: str | None = Header(default=None, alias="X-LLM-API-Key"),
+):
+    try:
+        return llm_engine.list_provider_models(payload.provider, payload.base_url, api_key)
+    except llm_engine.ProviderError as exc:
+        reason = str(exc)
+        status = 502
+        if reason in {"invalid_provider", "invalid_base_url"}:
+            status = 400
+        elif reason in {"missing_api_key", "provider_auth_error"}:
+            status = 401
+        raise HTTPException(status, detail=reason) from None
+
+
+@app.post("/api/llm/test")
+def llm_test(
+    payload: ProviderProbe,
+    api_key: str | None = Header(default=None, alias="X-LLM-API-Key"),
+):
+    return llm_engine.test_provider_connection(
+        payload.provider, payload.model, payload.base_url, api_key
+    )
+
+
+def query_workspace_chat(payload: ChatQueryRequest, api_key: str | None = None):
     if not payload.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
@@ -946,12 +991,15 @@ def query_workspace_chat(payload: ChatQueryRequest):
             shard_ids=payload.shard_ids if payload.shard_ids else None,
             top_k=payload.top_k,
         )
-        answer = synthesize_grounded_answer(
-            payload.query.strip(),
-            chunks,
-            model=payload.model,
-            online=payload.online,
-        )
+        if payload.online or payload.llm_provider == "ollama":
+            answer = llm_engine.synthesize_grounded_answer_detailed(
+                payload.query.strip(), chunks, model=payload.model, online=payload.online,
+                provider=payload.llm_provider, base_url=payload.llm_base_url, api_key=api_key,
+            )["answer"]
+        else:
+            answer = synthesize_grounded_answer(
+                payload.query.strip(), chunks, model=payload.model, online=False,
+            )
         return {
             "answer": answer,
             "chunks_used": len(chunks),
@@ -970,17 +1018,26 @@ def query_workspace_chat(payload: ChatQueryRequest):
 
 
 @app.post("/api/chat/query", name="query_workspace_chat")
-async def query_workspace_chat_endpoint(payload: ChatEndpointRequest):
+async def query_workspace_chat_endpoint(
+    payload: ChatEndpointRequest,
+    api_key: str | None = Header(default=None, alias="X-LLM-API-Key"),
+):
     if not payload.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    if payload.pipeline_config is None and not _use_pase_orchestrator():
-        return await asyncio.to_thread(query_workspace_chat, payload)
+    online_trace = payload.online and payload.include_pase_meta
+    if payload.pipeline_config is None and not online_trace and not _use_pase_orchestrator():
+        return await asyncio.to_thread(query_workspace_chat, payload, api_key)
 
     state = PipelineState.from_chat_request(payload.model_dump(exclude={"include_pase_meta"}))
     with closing(SearchSession(get_db_connection)) as session:
         factory = get_db_connection if state.mounted_shard_ids or state.mounted_rack_ids else session
-        pipeline = build_default_gas2_orchestrator(factory)
+        if payload.online or payload.llm_provider == "ollama":
+            pipeline = build_default_gas2_orchestrator(
+                factory, provider=payload.llm_provider, base_url=payload.llm_base_url, api_key=api_key,
+            )
+        else:
+            pipeline = build_default_gas2_orchestrator(factory)
         try:
             run = await pipeline.run(state)
         except PipelineSelectionError as exc:
