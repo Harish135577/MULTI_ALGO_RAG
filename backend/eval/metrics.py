@@ -66,3 +66,40 @@ def reduction_percentages(chunk_counts, routed_shards):
         "shard_reduction_pct": 100 * len(skipped) / len(chunk_counts) if chunk_counts else 0.0,
         "chunk_reduction_pct": 100 * sum(chunk_counts[s] for s in skipped) / total if total else 0.0,
     }
+
+
+def precision_at_k(retrieved_doc_ids, relevant_doc_ids, k):
+    if k <= 0:
+        return 0.0
+    return len(set(relevant_doc_ids).intersection(retrieved_doc_ids[:k])) / k
+
+
+def top_k_metrics(rankings, cutoffs):
+    """Macro averages over answerable queries, with reciprocal rank truncated at K."""
+    sweep = {}
+    for k in cutoffs:
+        if type(k) is not int or k <= 0:
+            raise ValueError("K must be a positive integer")
+        totals = dict(recall=0.0, precision=0.0, mrr=0.0, ndcg=0.0)
+        for ranked, relevant in rankings:
+            totals["recall"] += recall_at_k(ranked, relevant, k)
+            totals["precision"] += precision_at_k(ranked, relevant, k)
+            totals["mrr"] += mrr(ranked[:k], relevant)
+            totals["ndcg"] += ndcg_at_k(ranked, relevant, k)
+        sweep[str(k)] = {
+            key: value / len(rankings) if rankings else None for key, value in totals.items()
+        }
+    return sweep
+
+
+def abstention_metrics(answerable_scores, unanswerable_scores, threshold):
+    """Treat a low score as a positive prediction of unanswerability."""
+    tp = sum(score < threshold for score in unanswerable_scores)
+    fp = sum(score < threshold for score in answerable_scores)
+    return {
+        "true_abstentions": tp,
+        "false_abstentions": fp,
+        "abstention_precision": tp / (tp + fp) if tp + fp else None,
+        "abstention_recall": tp / len(unanswerable_scores) if unanswerable_scores else None,
+        "false_abstention_rate": fp / len(answerable_scores) if answerable_scores else None,
+    }
