@@ -1,10 +1,10 @@
 export const stages = [
   {
     id: "query", bit: 1, name: "Query Transformation",
-    purpose: "Pass the original question through unchanged. Rewriting is planned.",
+    purpose: "Add a hypothetical passage for dense search or up to two alternative queries. Routing uses your original question.",
     algorithms: [
-      { id: "hyde", label: "HyDE", status: "planned" },
-      { id: "multi_query", label: "Multi-Query Rewriting", status: "planned" },
+      { id: "hyde", label: "HyDE", status: "live" },
+      { id: "multi_query", label: "Multi-Query Rewriting", status: "live" },
       { id: "step_back", label: "Step-Back Prompting", status: "planned" },
     ],
   },
@@ -42,9 +42,9 @@ export const stages = [
     id: "synthesis", bit: 16, name: "Evaluation & Synthesis",
     purpose: "Generate an answer from retrieved evidence. Turn this stage off to return sources only.",
     algorithms: [
-      { id: "offline_llm_synthesis", label: "Standard generation · Local Ollama", status: "live" },
+      { id: "offline_llm_synthesis", label: "Grounded answer · Selected model", status: "live" },
       { id: "citation_grounding", label: "Citation grounding", status: "live" },
-      { id: "self_critique", label: "Self-critique", status: "planned" },
+      { id: "self_critique", label: "Self-critique", status: "live" },
       { id: "crag", label: "Corrective RAG", status: "planned" },
       { id: "self_rag", label: "Self-RAG loop", status: "planned" },
     ],
@@ -99,7 +99,7 @@ export function toggleAlgorithm(config: PipelineConfig, stage: StageId, id: Live
       ids.delete("metadata_router");
       ids.add("gas2_shard_router");
     }
-    if (id === "citation_grounding") ids.add("offline_llm_synthesis");
+    if (id === "citation_grounding" || id === "self_critique") ids.add("offline_llm_synthesis");
     ids.add(id);
   }
   return { ...config, preset: null, selected_algorithms: { ...config.selected_algorithms, [stage]: [...ids] } };
@@ -116,7 +116,7 @@ export function selectionError(config: PipelineConfig): string | null {
   }
   if ((config.stage_mask & 4) && !selected.retrieval?.length) return "Choose a retrieval method or turn retrieval off.";
   if ((config.stage_mask & 16) && !selected.synthesis?.includes("offline_llm_synthesis")) {
-    return "Enable local generation or turn synthesis off.";
+    return "Enable answer generation or turn synthesis off.";
   }
   return null;
 }

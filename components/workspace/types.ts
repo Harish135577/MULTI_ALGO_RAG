@@ -62,6 +62,15 @@ export interface PaseMeta extends Partial<PipelineConfig>, SynthesisDetails {
   state_version: number;
   schema_version: string;
   config_hash?: string;
+  llm_calls_used?: number;
+  llm_budget_exhausted?: boolean;
+  query_variants_count?: number;
+  hyde_generated?: boolean;
+  hyde_skipped_reason?: string | null;
+  multi_query_skipped_reason?: string | null;
+  self_critique_applied?: boolean;
+  self_critique_revised?: boolean;
+  self_critique_skipped_reason?: string | null;
   routing_bypassed?: boolean;
   retrieval_mode?: "dense_vector" | "lexical_fts" | "gas2_retrieval";
   dense_candidates?: number;

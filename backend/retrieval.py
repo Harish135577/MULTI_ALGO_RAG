@@ -78,13 +78,15 @@ def run_gas2_retrieval(
     *,
     bypass_routing: bool = False,
     retrieval_mode: RetrievalMode | None = None,
+    hyde_passage: str | None = None,
+    query_variants: tuple[str, ...] = (),
 ) -> Tuple[List[Dict], Dict]:
     """Search mounted sources or route the query to matching shards and their neighbors."""
     dense_enabled = retrieval_mode != "lexical_fts"
     lexical_enabled = retrieval_mode != "dense_vector"
     global_search = bypass_routing and not (rack_ids or shard_ids)
     needs_route = not (rack_ids or shard_ids or bypass_routing) and planned_shard_ids is None
-    if global_search:
+    if global_search or query_variants or hyde_passage:
         top_k = max(0, min(top_k, 50))
     if query_vec is None and (needs_route or dense_enabled):
         query_vec = compute_query_fingerprint(query)
@@ -151,7 +153,8 @@ def run_gas2_retrieval(
 
             filters = (target_shard_ids,) if target_shard_ids else ()
 
-        dense, lexical = [], []
+        batches: list[list[dict]] = []
+        dense_count = lexical_count = 0
         if filters or global_search:
             candidate_k = max(top_k * 4, 20)
             score = "1 - (c.embedding <=> %s::vector) AS dense_score"
@@ -163,31 +166,45 @@ def run_gas2_retrieval(
                 FROM document_chunks c
                 {join}
             """
-            if dense_enabled:
-                cur.execute(
-                    select + f"""
-                        WHERE ({predicate}) AND c.embedding IS NOT NULL
-                        ORDER BY c.embedding <=> %s::vector ASC
-                        LIMIT %s
-                    """,
-                    (q_vec_str, *filters, q_vec_str, candidate_k),
-                )
-                dense = cur.fetchall()
-            if lexical_enabled:
-                cur.execute(
-                    select + f"""
-                        WHERE to_tsvector('english', c.content) @@ plainto_tsquery('english', %s)
-                          AND ({predicate})
-                        ORDER BY ts_rank(to_tsvector('english', c.content),
-                                         plainto_tsquery('english', %s)) DESC, c.id
-                        LIMIT %s
-                    """,
-                    (q_vec_str if dense_enabled else query, query, *filters, query, candidate_k),
-                )
-                lexical = cur.fetchall()
+            searches = [(query, lexical_enabled)]
+            if dense_enabled and hyde_passage:
+                searches.append((hyde_passage, False))
+            for alternative in query_variants[:2]:
+                searches.append((alternative, lexical_enabled))
+
+            for text, use_lexical in searches:
+                vector = q_vec_str
+                if dense_enabled:
+                    if text != query:
+                        vector = _vec_to_pg(compute_query_fingerprint(text))
+                    cur.execute(
+                        select + f"""
+                            WHERE ({predicate}) AND c.embedding IS NOT NULL
+                            ORDER BY c.embedding <=> %s::vector ASC
+                            LIMIT %s
+                        """,
+                        (vector, *filters, vector, candidate_k),
+                    )
+                    rows = cur.fetchall()
+                    dense_count += len(rows)
+                    batches.append(rows)
+                if use_lexical:
+                    cur.execute(
+                        select + f"""
+                            WHERE to_tsvector('english', c.content) @@ plainto_tsquery('english', %s)
+                              AND ({predicate})
+                            ORDER BY ts_rank(to_tsvector('english', c.content),
+                                             plainto_tsquery('english', %s)) DESC, c.id
+                            LIMIT %s
+                        """,
+                        (vector if dense_enabled else text, text, *filters, text, candidate_k),
+                    )
+                    rows = cur.fetchall()
+                    lexical_count += len(rows)
+                    batches.append(rows)
 
     groups = []
-    for rows in (dense, lexical):
+    for rows in batches:
         group = []
         for row in rows:
             item = _candidate(row)
@@ -200,15 +217,19 @@ def run_gas2_retrieval(
         groups.append(group)
 
     if retrieval_mode:
-        trace.update(dense_candidates=len(dense), lexical_candidates=len(lexical))
-    if not (dense_enabled and lexical_enabled):
-        ranked = (groups[0] if dense_enabled else groups[1])[:top_k]
-    elif retrieval_mode is None and any(item.chunk_id is None for group in groups for item in group):
+        trace.update(dense_candidates=dense_count, lexical_candidates=lexical_count)
+    if not groups and not (dense_enabled and lexical_enabled):
+        ranked = []
+    elif len(groups) == 1:
+        ranked = groups[0][:top_k]
+    elif retrieval_mode is None and not query_variants and not hyde_passage and any(
+        item.chunk_id is None for group in groups for item in group
+    ):
         # Older projections have no stable identity for cross-branch matches.
         ranked = (groups[0] or groups[1])[:top_k]
     else:
         ranked = fuse_evidence_lists(groups, rrf_k=60, top_k=top_k)
-        trace.update(fusion_method="rrf", dense_candidates=len(dense), lexical_candidates=len(lexical))
+        trace.update(fusion_method="rrf", dense_candidates=dense_count, lexical_candidates=lexical_count)
 
     results = []
     for item in ranked:

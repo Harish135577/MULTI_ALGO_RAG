@@ -55,6 +55,24 @@ const modes: Record<string, string> = {
   MOUNTED_SHARDS_AND_RACKS: "Shards and web racks",
 };
 
+function InferenceTrace({ meta }: { meta: PaseMeta }) {
+  const variants = meta.query_variants_count ?? 0;
+  const critique = meta.self_critique_skipped_reason;
+  return (
+    <>
+      {meta.llm_calls_used != null && (
+        <p>LLM calls · {meta.llm_calls_used}{meta.llm_budget_exhausted && " · Budget exhausted"}</p>
+      )}
+      {meta.hyde_generated && <p>HyDE · Generated a hypothetical passage</p>}
+      {meta.hyde_skipped_reason && <p>HyDE skipped · {meta.hyde_skipped_reason.replaceAll("_", " ")}</p>}
+      {variants > 0 && <p>Multi-query · {variants} alternative {variants === 1 ? "query" : "queries"}</p>}
+      {meta.multi_query_skipped_reason && <p>Multi-query skipped · {meta.multi_query_skipped_reason.replaceAll("_", " ")}</p>}
+      {meta.self_critique_applied && <p>Self-critique · {meta.self_critique_revised ? "Draft revised" : "Draft confirmed"}</p>}
+      {critique && <p>Self-critique skipped · {critique.replaceAll("_", " ")}</p>}
+    </>
+  );
+}
+
 export default function Gas2TraceBadge({ trace, meta }: Gas2TraceBadgeProps) {
   if (!trace?.mode && !meta) return null;
   const citations = meta?.citation_grounding;
@@ -99,6 +117,7 @@ export default function Gas2TraceBadge({ trace, meta }: Gas2TraceBadgeProps) {
               ))}
             </ol>
           )}
+          {meta && <InferenceTrace meta={meta} />}
           {(provider || model) && <p>Synthesis · {[provider, model].filter(Boolean).join(" · ")}</p>}
           {(meta?.routing_bypassed || trace?.routing_bypassed) && <p>Routing bypassed</p>}
           {citations && (
