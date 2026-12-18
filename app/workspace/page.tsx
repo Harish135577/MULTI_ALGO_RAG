@@ -8,6 +8,9 @@ import { ChatComposer } from "@/components/workspace/ChatComposer";
 import { ChatEmptyState } from "@/components/workspace/ChatEmptyState";
 import { ChatMessageList } from "@/components/workspace/ChatMessageList";
 import { ScrapingLibraryModal } from "@/components/workspace/scraping/ScrapingLibraryModal";
+import { ModelSettingsModal } from "@/components/workspace/ModelSettingsModal";
+import { useModels } from "@/components/workspace/useModels";
+import { Button } from "@/components/ui";
 import { SourceChipBar } from "@/components/workspace/SourceChipBar";
 import { WorkspaceHeader } from "@/components/workspace/WorkspaceHeader";
 import { WorkspaceSidebar } from "@/components/workspace/WorkspaceSidebar";
@@ -16,14 +19,15 @@ import { useSources } from "@/components/workspace/useSources";
 
 function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; scrapingOnly: boolean }) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [panel, setPanel] = useState<"library" | "pipeline" | null>(null);
-  const [model, setModel] = useState("llama3-8b");
-  const [online, setOnline] = useState(false);
+  const [panel, setPanel] = useState<"library" | "pipeline" | "models" | null>(null);
+  const models = useModels();
   const [draft, setDraft] = useState("");
   const [session, setSession] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const [pipelineConfig, setPipelineConfig] = useState(loadPipelineConfig);
-  const chat = useChat(pipelineConfig);
+  const chat = useChat(pipelineConfig, models.access);
+  const setup = models.access(models.selection).notice;
+  const notice = chat.notice || setup;
   const { sources, mode, library, shardIds, rackIds, remove } = useSources(initialShards, scrapingOnly);
 
   function applyPipeline(config: PipelineConfig) {
@@ -50,14 +54,14 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
   }
 
   function send() {
-    void chat.send({
+    const sent = chat.send({
       query: draft.trim(),
       rack_ids: rackIds,
       shard_ids: shardIds,
-      model,
-      online,
+      ...models.selection,
       top_k: 5,
     });
+    if (!sent) return;
     setDraft("");
     input.current?.focus();
   }
@@ -68,11 +72,11 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
         rackCount={rackIds.length} libraryOpen={panel === "library"} pipelineOpen={panel === "pipeline"}
         newChat={newChat} openLibrary={openLibrary} openPipeline={() => setPanel("pipeline")} />
       <div className="flex min-w-0 flex-1 flex-col">
-        <WorkspaceHeader mode={mode} model={model} online={online} onMenu={() => setMobileOpen(true)}
-          onModel={setModel} onOnline={(web) => {
-            if (web === online) return;
-            setOnline(web);
-            setModel(web ? "gemini-1.5-pro" : "llama3-8b");
+        <WorkspaceHeader mode={mode} model={models.selection.model} models={models.models} online={models.online}
+          needsSetup={Boolean(setup)} onSettings={() => setPanel("models")} onMenu={() => setMobileOpen(true)}
+          onModel={models.select} onOnline={(online) => {
+            chat.dismissNotice();
+            models.setOnline(online);
           }} />
         <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 sm:px-6">
           {chat.turns.length ? (
@@ -88,11 +92,25 @@ function Workspace({ initialShards, scrapingOnly }: { initialShards: string[]; s
         <div className="max-h-[58dvh] shrink-0 overflow-y-auto px-4 pt-2 pb-5 sm:px-6 sm:pb-7">
           <div className="mx-auto max-w-[820px]">
             <SourceChipBar mode={mode} sources={sources} onManage={openLibrary} onRemove={remove} />
+            {notice && (
+              <div role="status" className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-secondary">
+                {notice}
+                <Button variant="outline" size="sm" onClick={() => setPanel("models")}>Model settings</Button>
+              </div>
+            )}
             <ChatComposer key={session} input={input} value={draft} onChange={setDraft} onSend={send}
               onCancel={chat.cancel} sending={chat.sending} needsRack={scrapingOnly && !rackIds.length} mode={mode} />
           </div>
         </div>
       </div>
+      {panel === "models" && (
+        <ModelSettingsModal providers={models.providers} applied={models.settings} failed={models.failed}
+          onReload={models.reload} onClose={() => setPanel(null)} onApply={(settings) => {
+            models.setSettings(settings);
+            chat.dismissNotice();
+            setPanel(null);
+          }} />
+      )}
       {panel === "library" && (
         <ScrapingLibraryModal onClose={() => setPanel(null)} library={library} />
       )}

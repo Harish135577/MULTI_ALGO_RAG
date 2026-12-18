@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "@/lib/api";
 import type { PipelineConfig } from "@/components/pipeline/stages";
-import type { ChatRequest, ChatResponse, SubmittedRequest, Turn } from "./types";
+import { jsonHeaders } from "./llm";
+import type { ChatRequest, ChatResponse, ModelSelection, SubmittedRequest, Turn } from "./types";
 
-export function useChat(pipelineConfig: PipelineConfig) {
+export function useChat(
+  pipelineConfig: PipelineConfig,
+  access: (request: ModelSelection) => { key: string; notice: string },
+) {
+  const [notice, setNotice] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [sending, setSending] = useState(false);
   const active = useRef<AbortController | null>(null);
@@ -19,6 +24,7 @@ export function useChat(pipelineConfig: PipelineConfig) {
   function reset() {
     stop();
     setTurns([]);
+    setNotice("");
   }
 
   function cancel() {
@@ -36,8 +42,16 @@ export function useChat(pipelineConfig: PipelineConfig) {
     return submit(turns[index].request, index);
   }
 
-  async function submit(request: SubmittedRequest, retryIndex?: number) {
-    if (active.current || !request.query.trim()) return;
+  function submit(request: SubmittedRequest, retryIndex?: number): boolean {
+    if (active.current || !request.query.trim()) return false;
+    const { key, notice } = access(request);
+    setNotice(notice);
+    if (notice) return false;
+    void execute(request, key, retryIndex);
+    return true;
+  }
+
+  async function execute(request: SubmittedRequest, key: string, retryIndex?: number) {
     const controller = new AbortController();
     active.current = controller;
     setSending(true);
@@ -54,14 +68,15 @@ export function useChat(pipelineConfig: PipelineConfig) {
     try {
       const response = await fetch(`${API_BASE}/api/chat/query`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: jsonHeaders(request.online ? key : ""),
+        redirect: "error",
         body: JSON.stringify(request),
         signal: controller.signal,
       });
       if (!response.ok) {
         const data: unknown = await response.json().catch(() => null);
         const detail = data && typeof data === "object" && "detail" in data ? data.detail : null;
-        finish({ error: typeof detail === "string" ? detail : "The request failed." });
+        finish({ error: typeof detail === "string" && !(key && detail.includes(key)) ? detail : "The request failed." });
         return;
       }
       const data: ChatResponse = await response.json();
@@ -85,5 +100,5 @@ export function useChat(pipelineConfig: PipelineConfig) {
     }
   }
 
-  return { turns, sending, send, retry, reset, cancel };
+  return { turns, sending, send, retry, reset, cancel, notice, dismissNotice: () => setNotice("") };
 }

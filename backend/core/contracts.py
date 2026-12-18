@@ -173,7 +173,11 @@ class CompatibilityReport(_Contract):
         return self.level.name
 
 
+_SYNTHESIS_FIELDS = {"provider", "fallback_used", "fallback_reason", "model_used"}
+
+
 class TraceEvent(StageRecord):
+    provider: str | None = Field(default=None, exclude_if=lambda value: value is None)
     fallback_used: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     fallback_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
     model_used: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -187,6 +191,7 @@ class ErrorRecord(_Contract):
 
 
 class AnswerObject(_Contract):
+    provider: str | None = None
     fallback_used: bool = False
     fallback_reason: str | None = None
     model_used: str | None = None
@@ -312,6 +317,8 @@ class PipelineState(_Contract):
     @classmethod
     def from_chat_request(cls, request: BaseModel | Mapping[str, object]) -> Self:
         data = request.model_dump() if isinstance(request, BaseModel) else dict(request)
+        data.pop("llm_provider", None)
+        data.pop("llm_base_url", None)
         query = data.pop("query")
         if not isinstance(query, str) or not query.strip():
             raise ContractViolationError("Query cannot be empty.")
@@ -387,6 +394,8 @@ class PipelineState(_Contract):
                 "state_version": self.state_version,
                 "trace": [event.model_dump(mode="json") for event in self.trace],
             }
+            if self.answer and self.answer.provider:
+                response["pase_meta"].update(self.answer.model_dump(include=_SYNTHESIS_FIELDS))
             if self.pipeline_config is not None:
                 meta = response["pase_meta"]
                 meta.update(self.pipeline_config.metadata())
@@ -427,7 +436,7 @@ def commit_transition(
         details = {}
         answer = changes.get("answer")
         if stage_id == StageId.SYNTHESIS and isinstance(answer, AnswerObject):
-            details = answer.model_dump(include={"fallback_used", "fallback_reason", "model_used"})
+            details = answer.model_dump(include=_SYNTHESIS_FIELDS)
         event = TraceEvent(**record.model_dump(), state_version=version, **details)
         candidate = state.model_dump()
         candidate.update(changes)

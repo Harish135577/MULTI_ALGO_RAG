@@ -1,6 +1,7 @@
 import { Activity, TriangleAlert } from "lucide-react";
 import { Badge } from "@/components/ui";
 import { presets, stages } from "./pipeline/stages";
+import { providerError } from "./workspace/llm";
 import type { PaseMeta } from "./workspace/types";
 
 export interface Stage1Shard {
@@ -40,6 +41,11 @@ interface Gas2TraceBadgeProps {
   meta?: PaseMeta;
 }
 
+const providers: Record<string, string> = {
+  ollama: "Ollama", gemini: "Gemini", groq: "Groq", openrouter: "OpenRouter",
+  openai: "OpenAI", custom: "Custom",
+};
+
 const modes: Record<string, string> = {
   CORPUS_WIDE: "Active corpus",
   EMPTY_SCOPE: "No mounted sources",
@@ -54,15 +60,18 @@ export default function Gas2TraceBadge({ trace, meta }: Gas2TraceBadgeProps) {
   const citations = meta?.citation_grounding;
   const retrieval = meta?.retrieval_mode ?? trace?.retrieval_mode;
   const synthesis = meta?.trace.find((event) => event.stage_id === "synthesis");
+  const providerId = synthesis?.provider ?? meta?.provider;
+  const provider = providerId && (providers[providerId] ?? providerId);
+  const model = synthesis?.model_used ?? meta?.model_used;
+  const reason = synthesis?.fallback_reason ?? meta?.fallback_reason;
   return (
     <div className="text-sm text-secondary">
-      {synthesis?.fallback_used && (
+      {(synthesis?.fallback_used ?? meta?.fallback_used) && (
         <p role="status" className="my-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
           <TriangleAlert size={15} className="shrink-0" />
           <span>
-            {synthesis.model_used ? `Ollama used the fallback model ${synthesis.model_used}.` :
-              "Ollama fallback. The response contains retrieved snippets only."}
-            {synthesis.fallback_reason && ` Reason: ${synthesis.fallback_reason.replaceAll("_", " ")}.`}
+            {provider && <strong>{provider} · </strong>}{providerError(reason)}{" "}
+            {model ? `Used the fallback model ${model}.` : "Showing retrieved passages only."}
           </span>
         </p>
       )}
@@ -90,7 +99,7 @@ export default function Gas2TraceBadge({ trace, meta }: Gas2TraceBadgeProps) {
               ))}
             </ol>
           )}
-          {synthesis?.model_used && <p>Model · {synthesis.model_used}</p>}
+          {(provider || model) && <p>Synthesis · {[provider, model].filter(Boolean).join(" · ")}</p>}
           {(meta?.routing_bypassed || trace?.routing_bypassed) && <p>Routing bypassed</p>}
           {citations && (
             <p>Citations verified · {citations.citations_verified}/{citations.citations_found}

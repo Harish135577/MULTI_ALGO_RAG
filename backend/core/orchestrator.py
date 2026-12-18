@@ -233,7 +233,10 @@ class PipelineOrchestrator:
         except Exception as exc:
             elapsed = (perf_counter() - started) * 1000
             recovered = stage not in _REQUIRED and not isinstance(exc, AuthorizationBoundaryError)
-            message = str(exc) or type(exc).__name__
+            if stage == StageId.SYNTHESIS:
+                message = "Synthesis failed"
+            else:
+                message = str(exc) or type(exc).__name__
             error = ErrorRecord(stage_id=stage, category=_category(exc), message=message)
             failed = commit_transition(
                 state,
