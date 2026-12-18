@@ -8,6 +8,7 @@ import io
 import json
 import time
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -20,7 +21,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from analyzer import QuarantineError
-from core.adapters import build_default_gas2_orchestrator
+from core.adapters import SearchSession, build_default_gas2_orchestrator
 from core.contracts import CompatibilityLevel, ErrorCategory, PipelineState
 from core.orchestrator import RunStatus
 from crawler import crawl_rack
@@ -945,7 +946,7 @@ def query_workspace_chat(payload: ChatQueryRequest):
                 {
                     "title_or_url": c["title_or_url"],
                     "source_type": "rack" if c.get("source_url") else "shard",
-                    "score": c["score"],
+                    "score": c["calibrated_score"] if c.get("calibrated_score") is not None else c["score"],
                 }
                 for c in chunks
             ],
@@ -963,8 +964,10 @@ async def query_workspace_chat_endpoint(payload: ChatEndpointRequest):
         return await asyncio.to_thread(query_workspace_chat, payload)
 
     state = PipelineState.from_chat_request(payload.model_dump(exclude={"include_pase_meta"}))
-    pipeline = build_default_gas2_orchestrator(get_db_connection)
-    run = await pipeline.run(state)
+    with closing(SearchSession(get_db_connection)) as session:
+        factory = get_db_connection if state.mounted_shard_ids or state.mounted_rack_ids else session
+        pipeline = build_default_gas2_orchestrator(factory)
+        run = await pipeline.run(state)
     if run.completion_status == RunStatus.FAILED:
         if run.state.compatibility.level == CompatibilityLevel.BLOCKED:
             raise HTTPException(status_code=400, detail="Invalid pipeline configuration.")

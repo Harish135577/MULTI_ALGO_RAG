@@ -1,5 +1,7 @@
-import httpx
+from time import monotonic
 from typing import List
+
+import httpx
 
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
@@ -32,17 +34,22 @@ def build_rag_prompt(query: str, chunks: List[dict]) -> str:
 
 
 def generate_offline_answer(query: str, chunks: List[dict], selected_model: str = "llama3-8b") -> str:
-    """
-    Sends retrieved chunks to local Ollama (localhost:11434) and returns a grounded answer.
-    Falls back safely to raw chunks if Ollama is not running.
-    """
-    if not chunks:
-        return (
-            f'No relevant passages were found for "{query}". '
-            "Try crawling a rack or uploading documents first."
-        )
+    return synthesize_grounded_answer_detailed(query, chunks, selected_model)["answer"]
 
-    ollama_model = LOCAL_MODEL_MAP.get(selected_model, "llama3.1")
+
+def synthesize_grounded_answer_detailed(
+    query: str, chunks: List[dict], model: str = "llama3-8b", online: bool = False,
+) -> dict:
+    if not chunks:
+        return {
+            "answer": f'No relevant passages were found for "{query}". '
+                      "Try crawling a rack or uploading documents first.",
+            "used_fallback": False,
+            "model_used": None,
+            "fallback_reason": None,
+        }
+
+    ollama_model = LOCAL_MODEL_MAP.get(model, "llama3.1")
     user_prompt = build_rag_prompt(query, chunks)
 
     payload = {
@@ -68,26 +75,45 @@ def generate_offline_answer(query: str, chunks: List[dict], selected_model: str 
     }
 
     try:
-        with httpx.Client(timeout=120.0) as client:
+        # Leave time for snippet recovery within the 120-second synthesis stage.
+        deadline = monotonic() + 110.0
+        with httpx.Client(timeout=110.0) as client:
             response = client.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload)
 
             # If the user picked a model not yet downloaded, fall back to llama3.1
             if response.status_code == 404 and ollama_model != "llama3.1":
                 payload["model"] = "llama3.1"
-                response = client.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload)
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise httpx.TimeoutException("Model retry budget exhausted")
+                response = client.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload, timeout=remaining)
 
             response.raise_for_status()
             data = response.json()
             answer = data.get("message", {}).get("content", "").strip()
             if answer:
-                return answer
-    except Exception as err:
-        fallback_lines = [
-            f"(Offline LLM unavailable: {err} — showing raw retrieved passages instead)\n"
-        ]
-        for idx, c in enumerate(chunks, start=1):
-            snippet = c["content"].strip().replace("\n", " ")[:350]
-            fallback_lines.append(f"[{idx}] ({c['title_or_url']} | score {c['score']})\n{snippet}...\n")
-        return "\n".join(fallback_lines).strip()
+                switched = payload["model"] != ollama_model
+                return {
+                    "answer": answer,
+                    "used_fallback": switched,
+                    "model_used": payload["model"],
+                    "fallback_reason": "requested_model_unavailable" if switched else None,
+                }
+            reason = "empty_response"
+    except httpx.TimeoutException:
+        reason = "ollama_timeout"
+    except httpx.HTTPStatusError:
+        reason = "ollama_http_error"
+    except Exception:
+        reason = "ollama_unavailable"
 
-    return "Local model returned an empty response."
+    lines = ["Offline LLM unavailable. Showing retrieved passages."]
+    for index, chunk in enumerate(chunks, 1):
+        snippet = chunk["content"].strip().replace("\n", " ")[:350]
+        lines.append(f"[{index}] {chunk.get('title_or_url', 'Local source')}\n{snippet}")
+    return {
+        "answer": "\n\n".join(lines),
+        "used_fallback": True,
+        "model_used": None,
+        "fallback_reason": reason,
+    }

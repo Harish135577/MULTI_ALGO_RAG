@@ -3,11 +3,13 @@
 import asyncio
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from threading import Lock
 from typing import Any
 
 from core.contracts import (
     AnswerObject,
     AuthorizationBoundaryError,
+    CompletionStatus,
     Evidence,
     Gas2Trace,
     PipelineState,
@@ -28,11 +30,53 @@ type ConnectionFactory = Callable[[], Any]
 _CHUNK_FIELDS = {"content", "source_url", "title_or_url", "dia_level", "score"}
 
 
-def _route(conn_factory: ConnectionFactory, query: str) -> Gas2Trace:
+class SearchSession:
+    """One request may lend its idle routing connection to the retrieval worker."""
+
+    def __init__(self, factory: ConnectionFactory):
+        self.factory = factory
+        self.idle = None
+        self.closed = False
+        self.lock = Lock()
+
+    @contextmanager
+    def borrow(self, *, retain=False):
+        with self.lock:
+            conn, self.idle = self.idle, None
+        if conn is None:
+            conn = self.factory()
+        try:
+            yield conn
+            if retain:
+                with self.lock:
+                    if not self.closed:
+                        self.idle = conn
+                        conn = None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def close(self):
+        # A timed-out worker still owns its connection until its query returns.
+        with self.lock:
+            self.closed = True
+            conn, self.idle = self.idle, None
+        if conn is not None:
+            conn.close()
+
+
+def _connection(factory, *, retain=False):
+    if isinstance(factory, SearchSession):
+        return factory.borrow(retain=retain)
+    return closing(factory())
+
+
+def _route(conn_factory, query: str) -> tuple[Gas2Trace, tuple[float, ...]]:
     import retrieval
 
-    vector = retrieval._vec_to_pg(retrieval.compute_query_fingerprint(query))
-    with closing(conn_factory()) as conn, conn.cursor() as cursor:
+    query_vec = tuple(retrieval.compute_query_fingerprint(query))
+    vector = retrieval._vec_to_pg(query_vec)
+    with _connection(conn_factory, retain=True) as conn, conn.cursor() as cursor:
         primary, total = retrieval.stage1_route_shards(cursor, vector, top_shards=2)
         ids = [item["shard_id"] for item in primary]
         neighbors = retrieval.get_one_hop_neighbors(cursor, ids, max_neighbors=2)
@@ -50,10 +94,10 @@ def _route(conn_factory: ConnectionFactory, query: str) -> Gas2Trace:
         total_shards=total,
         shards_searched=count,
         search_space_reduction_pct=reduction,
-    )
+    ), query_vec
 
 
-def make_routing_handler(conn_factory: ConnectionFactory) -> StageHandler:
+def make_routing_handler(conn_factory: ConnectionFactory | SearchSession) -> StageHandler:
     async def route(state: PipelineState, active_algorithms, required_adapters):
         if state.mounted_rack_ids or state.mounted_shard_ids:
             decision = RoutingDecision(
@@ -61,46 +105,17 @@ def make_routing_handler(conn_factory: ConnectionFactory) -> StageHandler:
             )
             return StageExecutionResult({"routing": decision})
 
-        trace = await asyncio.to_thread(_route, conn_factory, state.original_query)
+        trace, vector = await asyncio.to_thread(_route, conn_factory, state.original_query)
         targets = trace.stage1_routed_shards + trace.stage2_graph_neighbors
-        decision = RoutingDecision(shard_ids=tuple(item.shard_id for item in targets))
+        decision = RoutingDecision(shard_ids=tuple(item.shard_id for item in targets), query_vec=vector)
         return StageExecutionResult({"routing": decision, "gas2_trace": trace})
 
     return route
 
 
-class _ChunkReader:
-    """Retain source columns that the legacy retriever omits from its output."""
-
-    def __init__(self, conn):
-        self.conn = conn
-        self.rows = []
-
-    @contextmanager
-    def cursor(self):
-        with self.conn.cursor() as cursor:
-            self._cursor = cursor
-            try:
-                yield self
-            finally:
-                self._cursor = None
-
-    def execute(self, *args, **kwargs):
-        return self._cursor.execute(*args, **kwargs)
-
-    def fetchone(self):
-        return self._cursor.fetchone()
-
-    def fetchall(self):
-        rows = self._cursor.fetchall()
-        if rows and "content" in rows[0]:
-            self.rows = rows
-        return rows
-
-
-def _evidence(state: PipelineState, chunk: dict, row: dict) -> Evidence:
-    rack = row.get("rackId", chunk.get("rack_id"))
-    shard = row.get("shardId", chunk.get("shard_id"))
+def _evidence(state: PipelineState, chunk: dict) -> Evidence:
+    rack = chunk.get("rack_id")
+    shard = chunk.get("shard_id")
     racks = state.mounted_rack_ids
     shards = state.mounted_shard_ids
     if racks or shards:
@@ -114,10 +129,13 @@ def _evidence(state: PipelineState, chunk: dict, row: dict) -> Evidence:
         shard = shard if shard in shards else None
 
     fields = {key: chunk[key] for key in _CHUNK_FIELDS}
+    for key in ("calibrated_score", "transformation_history", "document_id", "chunk_id"):
+        if key in chunk:
+            fields[key] = chunk[key]
     return Evidence.from_legacy_chunk(fields, rack_id=rack, shard_id=shard)
 
 
-def _retrieve(conn_factory: ConnectionFactory, state: PipelineState) -> StageExecutionResult:
+def _retrieve(conn_factory: ConnectionFactory | SearchSession, state: PipelineState) -> StageExecutionResult:
     from retrieval import run_gas2_retrieval
 
     shards = state.mounted_shard_ids
@@ -128,56 +146,67 @@ def _retrieve(conn_factory: ConnectionFactory, state: PipelineState) -> StageExe
         and state.stage_records[-1].stage_id == StageId.ROUTING
         and state.stage_records[-1].outcome == StageOutcome.COMMITTED
     )
+    options = {}
     if planned:
-        shards = state.routing.shard_ids
-        if not shards:
-            return EmptyResult({"selected_context_ids": ()})
+        options["planned_shard_ids"] = list(state.routing.shard_ids)
+        options["query_vec"] = state.routing.query_vec
 
-    with closing(conn_factory()) as conn:
-        reader = _ChunkReader(conn)
+    with _connection(conn_factory) as conn:
         chunks, trace = run_gas2_retrieval(
-            conn=reader,
+            conn=conn,
             query=state.original_query,
             rack_ids=list(state.mounted_rack_ids) or None,
             shard_ids=list(shards) or None,
             top_k=state.top_k,
+            **options,
         )
 
-    if reader.rows and len(reader.rows) != len(chunks):
-        raise AuthorizationBoundaryError("Chunk source count differs from retrieval results")
-    items = []
-    for index, chunk in enumerate(chunks):
-        row = reader.rows[index] if reader.rows else {}
-        if row and row["content"] != chunk["content"]:
-            raise AuthorizationBoundaryError("Chunk order differs from retrieval results")
-        items.append(_evidence(state, chunk, row))
-
+    if planned:
+        routing_trace = state.gas2_trace.model_dump()
+        for key in ("fusion_method", "dense_candidates", "lexical_candidates"):
+            if key in trace:
+                routing_trace[key] = trace[key]
+        trace = routing_trace
+    items = [_evidence(state, chunk) for chunk in chunks]
     updates = {
         "evidence_ledger": state.evidence_ledger + tuple(items),
         "selected_context_ids": tuple(item.evidence_id for item in items),
-        "gas2_trace": state.gas2_trace if planned else trace,
+        "gas2_trace": trace,
     }
     if not items:
         return EmptyResult(updates)
     return StageExecutionResult(updates)
 
 
-def make_retrieval_handler(conn_factory: ConnectionFactory) -> StageHandler:
+def make_retrieval_handler(conn_factory: ConnectionFactory | SearchSession) -> StageHandler:
     async def retrieve(state: PipelineState, active_algorithms, required_adapters):
         return await asyncio.to_thread(_retrieve, conn_factory, state)
 
     return retrieve
 
 
-def _synthesize(state: PipelineState) -> str:
-    from retrieval import synthesize_grounded_answer
+def _synthesize(state: PipelineState) -> AnswerObject:
+    import retrieval
 
     ledger = {item.evidence_id: item for item in state.evidence_ledger}
     chunks = []
     for key in state.selected_context_ids:
         chunks.append(ledger[key].model_dump(include=_CHUNK_FIELDS))
-    return synthesize_grounded_answer(
-        state.original_query, chunks, model=state.model, online=state.online
+    detailed = vars(retrieval).get("synthesize_grounded_answer_detailed")
+    if detailed is None:
+        text = retrieval.synthesize_grounded_answer(
+            state.original_query, chunks, model=state.model, online=state.online
+        )
+        return AnswerObject(text=text)
+
+    result = detailed(state.original_query, chunks, model=state.model, online=state.online)
+    snippets = result["used_fallback"] and not result["model_used"]
+    return AnswerObject(
+        text=result["answer"],
+        status=CompletionStatus.PARTIAL if snippets else CompletionStatus.COMPLETE,
+        fallback_used=result["used_fallback"],
+        fallback_reason=result["fallback_reason"],
+        model_used=result["model_used"],
     )
 
 
@@ -185,7 +214,7 @@ def make_synthesis_handler() -> StageHandler:
     async def synthesize(state: PipelineState, active_algorithms, required_adapters):
         answer = await asyncio.to_thread(_synthesize, state)
         return StageExecutionResult(
-            {"answer": AnswerObject(text=answer)},
+            {"answer": answer},
             insufficient_evidence=not state.selected_context_ids,
         )
 
@@ -201,7 +230,7 @@ async def _guard_context(state, active_algorithms, required_adapters):
     return StageExecutionResult({"selected_context_ids": ids})
 
 
-def build_default_gas2_orchestrator(conn_factory: ConnectionFactory) -> PipelineOrchestrator:
+def build_default_gas2_orchestrator(conn_factory: ConnectionFactory | SearchSession) -> PipelineOrchestrator:
     return PipelineOrchestrator({
         StageId.QUERY: _keep_query,
         StageId.ROUTING: make_routing_handler(conn_factory),

@@ -126,3 +126,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_shard_hash
 CREATE INDEX IF NOT EXISTS idx_chunks_hash ON document_chunks ("contentHash");
 CREATE INDEX IF NOT EXISTS idx_edges_source_weight ON shard_edges ("sourceShardId", weight DESC);
 CREATE INDEX IF NOT EXISTS idx_centroids_rack ON rack_centroids ("rackId");
+
+CREATE INDEX IF NOT EXISTS idx_shards_centroid_hnsw
+    ON knowledge_shards USING hnsw (centroid vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw
+    ON document_chunks USING hnsw (embedding vector_cosine_ops);

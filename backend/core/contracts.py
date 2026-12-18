@@ -99,6 +99,7 @@ class QueryVariant(_Contract):
 
 
 class RoutingDecision(_Contract):
+    query_vec: tuple[float, ...] | None = None
     rack_ids: tuple[str, ...] = ()
     shard_ids: tuple[str, ...] = ()
 
@@ -172,6 +173,9 @@ class CompatibilityReport(_Contract):
 
 
 class TraceEvent(StageRecord):
+    fallback_used: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    fallback_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    model_used: str | None = Field(default=None, exclude_if=lambda value: value is None)
     state_version: int = Field(ge=1)
 
 
@@ -182,6 +186,9 @@ class ErrorRecord(_Contract):
 
 
 class AnswerObject(_Contract):
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+    model_used: str | None = None
     text: str
     status: CompletionStatus = CompletionStatus.COMPLETE
 
@@ -244,6 +251,9 @@ class Gas2Trace(_Contract):
     total_shards: int
     shards_searched: int
     search_space_reduction_pct: float
+    fusion_method: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    dense_candidates: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    lexical_candidates: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
 
 
 _BOUNDARY = frozenset({
@@ -379,7 +389,11 @@ def commit_transition(
     version = state.state_version + 1
     try:
         record = StageRecord(stage_id=stage_id, outcome=outcome, reason=reason)
-        event = TraceEvent(**record.model_dump(), state_version=version)
+        details = {}
+        answer = changes.get("answer")
+        if stage_id == StageId.SYNTHESIS and isinstance(answer, AnswerObject):
+            details = answer.model_dump(include={"fallback_used", "fallback_reason", "model_used"})
+        event = TraceEvent(**record.model_dump(), state_version=version, **details)
         candidate = state.model_dump()
         candidate.update(changes)
         candidate.update(
