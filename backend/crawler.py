@@ -205,7 +205,7 @@ def _persist_document_chunks(
     Chunks text, generates embeddings, and writes to document_chunks + telemetry_logs.
     Returns the first chunk's embedding vector (for micro-centroid computation), or None if skipped.
     """
-    chunks = chunk_text(extracted_md, chunk_size=500, overlap=80)
+    chunks = chunk_text(extracted_md)
     if not chunks:
         return None
 

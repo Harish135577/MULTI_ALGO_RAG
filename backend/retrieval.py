@@ -1,5 +1,9 @@
+from math import isfinite
 from typing import Dict, List, Optional, Tuple
 
+import llm_engine
+from core.contracts import AuthorizationBoundaryError, Evidence
+from core.merge import fuse_evidence_lists
 from cskg import get_one_hop_neighbors
 from llm_engine import generate_offline_answer
 from sfe import compute_query_fingerprint
@@ -66,9 +70,12 @@ def run_gas2_retrieval(
     rack_ids: Optional[List[str]] = None,
     shard_ids: Optional[List[str]] = None,
     top_k: int = 5,
+    query_vec: Optional[List[float]] = None,
+    planned_shard_ids: Optional[List[str]] = None,
 ) -> Tuple[List[Dict], Dict]:
     """Search mounted sources or route the query to matching shards and their neighbors."""
-    query_vec = compute_query_fingerprint(query)
+    if query_vec is None:
+        query_vec = compute_query_fingerprint(query)
     q_vec_str = _vec_to_pg(query_vec)
 
     trace: Dict = {
@@ -101,6 +108,9 @@ def run_gas2_retrieval(
             join = ""
             predicate = 'c."rackId" = ANY(%s)'
             filters = (rack_ids,)
+        elif planned_shard_ids is not None:
+            trace["shards_searched"] = len(planned_shard_ids)
+            filters = (list(planned_shard_ids),) if planned_shard_ids else ()
         else:
             primary_shards, total_shards = stage1_route_shards(cur, q_vec_str, top_shards=2)
             primary_ids = [s["shard_id"] for s in primary_shards]
@@ -120,74 +130,85 @@ def run_gas2_retrieval(
 
             filters = (target_shard_ids,) if target_shard_ids else ()
 
-        rows = []
+        dense, lexical = [], []
         if filters:
-            # Only fixed SQL fragments are interpolated. All inputs are bound parameters.
-            sql = f"""
-                SELECT
-                    c.id,
-                    c.content,
-                    c.metadata,
-                    c."rackId",
-                    c."shardId",
-                    {title} AS shard_title,
-                    (1 - (c.embedding <=> %s::vector)) AS dense_score,
-                    COALESCE(ts_rank(to_tsvector('english', c.content),
-                                     plainto_tsquery('english', %s)), 0.0) AS lex_score
+            candidate_k = max(top_k * 4, 20)
+            select = f"""
+                SELECT c.id, c."documentId", c.content, c.metadata, c."rackId", c."shardId",
+                       {title} AS shard_title, 1 - (c.embedding <=> %s::vector) AS dense_score
                 FROM document_chunks c
                 {join}
-                WHERE {predicate}
-                ORDER BY (
-                    0.75 * (1 - (c.embedding <=> %s::vector))
-                    + 0.25 * COALESCE(ts_rank(to_tsvector('english', c.content),
-                                              plainto_tsquery('english', %s)), 0.0)
-                ) DESC
-                LIMIT %s;
             """
-            cur.execute(sql, (q_vec_str, query, *filters, q_vec_str, query, top_k))
-            rows = cur.fetchall()
+            cur.execute(
+                select + f"""
+                    WHERE ({predicate}) AND c.embedding IS NOT NULL
+                    ORDER BY c.embedding <=> %s::vector ASC
+                    LIMIT %s
+                """,
+                (q_vec_str, *filters, q_vec_str, candidate_k),
+            )
+            dense = cur.fetchall()
+            cur.execute(
+                select + f"""
+                    WHERE to_tsvector('english', c.content) @@ plainto_tsquery('english', %s)
+                      AND ({predicate})
+                    ORDER BY ts_rank(to_tsvector('english', c.content),
+                                     plainto_tsquery('english', %s)) DESC, c.id
+                    LIMIT %s
+                """,
+                (q_vec_str, query, *filters, query, candidate_k),
+            )
+            lexical = cur.fetchall()
+
+    groups = []
+    for rows in (dense, lexical):
+        group = []
+        for row in rows:
+            item = _candidate(row)
+            if shard_ids or rack_ids:
+                if item.shard_id not in (shard_ids or ()) and item.rack_id not in (rack_ids or ()):
+                    raise AuthorizationBoundaryError("Chunk outside mounted sources")
+            elif item.shard_id not in filters[0]:
+                raise AuthorizationBoundaryError("Chunk outside planned shards")
+            group.append(item)
+        groups.append(group)
+
+    # Older projections without chunk IDs cannot safely identify cross-branch matches.
+    if any(item.chunk_id is None for group in groups for item in group):
+        ranked = (groups[0] or groups[1])[:top_k]
+    else:
+        ranked = fuse_evidence_lists(groups, rrf_k=60, top_k=top_k)
+        trace.update(fusion_method="rrf", dense_candidates=len(dense), lexical_candidates=len(lexical))
 
     results = []
-    for r in rows:
-        meta = r.get("metadata") or {}
-        if meta.get("source_url"):
-            source_label = meta["source_url"]
-        elif r.get("shard_title"):
-            source_label = f"Shard: {r['shard_title']}"
-        elif meta.get("title"):
-            source_label = meta["title"]
-        elif r.get("rackId"):
-            source_label = f"Rack: {r['rackId']}"
-        else:
-            source_label = "Local Shard"
-
-        results.append({
-            "content": r["content"],
-            "source_url": meta.get("source_url"),
-            "title_or_url": source_label,
-            "dia_level": meta.get("dia_level", "L0"),
-            "score": round(float(r.get("dense_score") or 0.0), 4),
-        })
-
+    for item in ranked:
+        results.append(item.model_dump(exclude={"provenance_hash", "evidence_id", "score_type"}))
     return results, trace
 
 
-def retrieve_relevant_chunks(
-    conn,
-    query: str,
-    rack_ids: Optional[List[str]] = None,
-    shard_ids: Optional[List[str]] = None,
-    top_k: int = 5,
-) -> List[Dict]:
-    """Return retrieved chunks without the routing trace."""
-    chunks, _ = run_gas2_retrieval(
-        conn=conn,
-        query=query,
-        rack_ids=rack_ids,
-        shard_ids=shard_ids,
-        top_k=top_k,
+def _candidate(row: dict) -> Evidence:
+    meta = row.get("metadata") or {}
+    title = meta.get("source_url")
+    if not title and row.get("shard_title"):
+        title = f"Shard: {row['shard_title']}"
+    if not title:
+        title = meta.get("title") or (f"Rack: {row['rackId']}" if row.get("rackId") else "Local Shard")
+    # A lexical hit may have a missing or zero-norm embedding (undefined cosine).
+    cosine = float(row.get("dense_score") or 0.0)
+    return Evidence(
+        content=row["content"],
+        source_url=meta.get("source_url"),
+        title_or_url=title,
+        dia_level=meta.get("dia_level") or "L0",
+        score=round(cosine, 4) if isfinite(cosine) else 0.0,
+        rack_id=row.get("rackId"),
+        shard_id=row.get("shardId"),
+        document_id=row.get("documentId"),
+        chunk_id=row.get("id"),
     )
-    return chunks
+
+
+synthesize_grounded_answer_detailed = vars(llm_engine).get("synthesize_grounded_answer_detailed")
 
 
 def synthesize_grounded_answer(

@@ -8,6 +8,9 @@ from core.contracts import Evidence
 def _identity(item: Evidence) -> tuple[str, str] | str:
     if item.document_id is not None and item.chunk_id is not None:
         return item.document_id, item.chunk_id
+    if item.chunk_id is not None:
+        # Rack chunks have no parent document but share the global chunk primary key.
+        return ("", item.chunk_id)
     # Legacy evidence IDs are request-local UUIDs, even for identical passages.
     return item.provenance_hash
 

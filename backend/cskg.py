@@ -1,7 +1,9 @@
+from collections import Counter
 from typing import Dict, List, Set
 import numpy as np
 
 from router import parse_pg_vector
+from sfe import extract_entities
 
 # Graph Edge Thresholds (Lightweight & Fully Offline — No LLM Required)
 MIN_CENTROID_SIM_FOR_EDGE = 0.45
@@ -59,6 +61,42 @@ def register_shard_entities(cur, shard_id: str, entities: List[str]) -> None:
         )
 
 
+def rebuild_shard_entities(cur, shard_id: str) -> None:
+    # New documents retain their original fingerprint entities on chunk zero.
+    cur.execute(
+        '''SELECT c.metadata->'entities' AS entities,
+                  CASE WHEN c.metadata->'entities' IS NULL THEN (
+                      SELECT left(string_agg(part.content, ' ' ORDER BY part."chunkIndex"), 15000)
+                      FROM document_chunks part WHERE part."documentId" = c."documentId"
+                  ) END AS legacy_text
+           FROM document_chunks c
+           WHERE c."shardId" = %s AND c."chunkIndex" = 0''',
+        (shard_id,),
+    )
+    frequencies = Counter()
+    for row in cur.fetchall():
+        entities = row["entities"]
+        if entities is None:
+            entities = extract_entities(row["legacy_text"] or "")
+        frequencies.update(set(entities))
+
+    cur.execute('DELETE FROM shard_entities WHERE "shardId" = %s', (shard_id,))
+    if frequencies:
+        cur.executemany(
+            'INSERT INTO shard_entities ("shardId", entity, frequency) VALUES (%s, %s, %s)',
+            [(shard_id, entity, count) for entity, count in frequencies.items()],
+        )
+
+
+def prune_edges(cur, shard_id, neighbors):
+    cur.execute(
+        '''DELETE FROM shard_edges
+           WHERE ("sourceShardId" = %s AND NOT ("targetShardId" = ANY(%s)))
+              OR ("targetShardId" = %s AND NOT ("sourceShardId" = ANY(%s)))''',
+        (shard_id, neighbors, shard_id, neighbors),
+    )
+
+
 def _cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
     denom = float(np.linalg.norm(vec_a) * np.linalg.norm(vec_b))
     if denom <= 1e-12:
@@ -96,6 +134,7 @@ def update_cskg_edges_for_shard(cur, shard_id: str) -> List[Dict]:
     shard_lookup = {s["id"]: s for s in shards}
 
     if shard_id not in shard_lookup:
+        prune_edges(cur, shard_id, [])
         return []
 
     target_shard = shard_lookup[shard_id]
@@ -133,7 +172,7 @@ def update_cskg_edges_for_shard(cur, shard_id: str) -> List[Dict]:
         shared_str = ", ".join(overlap[:8])
 
         # Store symmetric bridge (A <-> B) so 1-hop traversal works from either shard
-        for src, dst in [(shard_id, other_id), (other_id, shard_id)]:
+        for src, dst in sorted([(shard_id, other_id), (other_id, shard_id)]):
             cur.execute(
                 '''
                 INSERT INTO shard_edges
@@ -157,6 +196,7 @@ def update_cskg_edges_for_shard(cur, shard_id: str) -> List[Dict]:
             "shared_entities": overlap[:8],
         })
 
+    prune_edges(cur, shard_id, [edge["target_shard_id"] for edge in created_edges])
     return created_edges
 
 

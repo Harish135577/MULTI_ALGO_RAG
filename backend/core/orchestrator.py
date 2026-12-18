@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from core.compatibility import AlgorithmDescriptor, _DEFAULT_SELECTIONS, evaluate_compatibility
 from core.contracts import (
+    AnswerObject,
     AuthorizationBoundaryError,
     CompatibilityLevel,
     ContractError,
@@ -111,12 +112,15 @@ def _commit_result(
     if result.insufficient_evidence:
         if stage != StageId.SYNTHESIS or result.updates.get("answer") is None:
             raise ContractViolationError("Insufficient evidence requires a synthesis answer")
+    answer = result.updates.get("answer")
+    degraded = stage == StageId.SYNTHESIS and isinstance(answer, AnswerObject) and answer.fallback_used
     return commit_transition(
         state,
         stage,
         expected_version=state.state_version,
         updates=result.updates,
-        reason=result.result_reason,
+        outcome=StageOutcome.DEGRADED if degraded else StageOutcome.COMMITTED,
+        reason=ResultReason.FALLBACK if degraded else result.result_reason,
     )
 
 
@@ -210,5 +214,6 @@ class PipelineOrchestrator:
 
         elapsed = (perf_counter() - started) * 1000
         return committed, StageExecution(
-            stage, elapsed, result.message, insufficient_evidence=result.insufficient_evidence
+            stage, elapsed, result.message, insufficient_evidence=result.insufficient_evidence,
+            recovered=committed.stage_records[-1].outcome == StageOutcome.DEGRADED,
         )

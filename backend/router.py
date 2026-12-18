@@ -5,7 +5,6 @@ from collections import Counter
 
 import numpy as np
 
-from ingestion import embedder
 
 TAU_0 = 0.42
 TAU_MIN = 0.35
@@ -48,41 +47,10 @@ def _keywords(text: str) -> list[str]:
     return keywords
 
 
-def build_semantic_fingerprint(filename: str, raw_text: str) -> str:
-    """Combine the title, opening, highest-scoring middle sentences, and ending."""
-    clean_name = re.sub(r"[_\-\.]+", " ", filename.rsplit(".", 1)[0])
-    words = raw_text.split()
-    if len(words) <= 450:
-        return f"Title: {clean_name}\n{raw_text}"
-
-    head = " ".join(words[:200])
-    tail = " ".join(words[-100:])
-    middle_text = " ".join(words[200:-100])
-
-    frequencies = Counter(_keywords(middle_text))
-    scored = []
-    for sentence in re.split(r"(?<=[.!?])\s+", middle_text):
-        if len(sentence.split()) < 5:
-            continue
-        sentence = sentence.strip()
-        tokens = _keywords(sentence)
-        score = sum(frequencies[token] for token in tokens) / max(1, len(tokens))
-        scored.append((score, sentence))
-
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    salient_words = []
-    for _, sentence in scored:
-        salient_words.extend(sentence.split())
-        if len(salient_words) >= 150:
-            break
-    salient = " ".join(salient_words[:150])
-
-    return f"Title: {clean_name}\n{head}\n{salient}\n{tail}"
-
-
 def generate_shard_centroid_from_text(text: str) -> list[float]:
-    vec = embedder.encode([text], normalize_embeddings=True)[0]
-    return vec.tolist()
+    from ingestion import generate_embeddings
+
+    return generate_embeddings([text])[0]
 
 
 def infer_topic_label(filename: str, raw_text: str) -> tuple[str, str]:
@@ -119,49 +87,49 @@ def update_welford(
     return n, float(mean), float(m2)
 
 
-def blend_centroid(
-    existing_centroid_str: str, new_vec: list[float], doc_count: int,
-) -> list[float]:
-    old_v = parse_pg_vector(existing_centroid_str)
-    new_v = np.array(new_vec, dtype=np.float32)
-    weight = max(1, doc_count)
-    blended = (old_v * weight + new_v) / (weight + 1)
-    norm = np.linalg.norm(blended)
-    if norm > 0:
-        blended = blended / norm
-    return blended.tolist()
+def add_to_resultant(resultant, vector) -> np.ndarray:
+    return np.asarray(resultant, dtype=np.float64) + vector
 
 
-def spherical_two_means(
-    vectors: np.ndarray, max_iter: int = 20,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return binary cluster labels and both centroids using spherical two-means."""
-    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    X = vectors / np.maximum(norms, 1e-12)
+def remove_from_resultant(resultant, vector) -> np.ndarray:
+    return np.asarray(resultant, dtype=np.float64) - vector
 
-    # Seed from the farthest points to keep shard splits reproducible.
-    mean_v = np.mean(X, axis=0)
-    mean_v /= max(np.linalg.norm(mean_v), 1e-12)
-    idx_a = int(np.argmin(X @ mean_v))
-    idx_b = int(np.argmin(X @ X[idx_a]))
 
-    c0 = X[idx_a].copy()
-    c1 = X[idx_b].copy()
-    labels = np.zeros(len(X), dtype=int)
+def normalize_resultant(resultant) -> np.ndarray:
+    vector = np.asarray(resultant, dtype=np.float64)
+    norm = np.linalg.norm(vector)
+    if norm == 0:
+        return np.zeros_like(vector)
+    return vector / norm
 
-    for _ in range(max_iter):
-        sim0 = X @ c0
-        sim1 = X @ c1
-        new_labels = (sim1 > sim0).astype(int)
-        if np.array_equal(new_labels, labels):
-            break
-        labels = new_labels
 
-        if np.any(labels == 0):
-            c0 = np.mean(X[labels == 0], axis=0)
-            c0 /= max(np.linalg.norm(c0), 1e-12)
-        if np.any(labels == 1):
-            c1 = np.mean(X[labels == 1], axis=0)
-            c1 /= max(np.linalg.norm(c1), 1e-12)
+def canonical_document_vector(fingerprint) -> np.ndarray:
+    vector = normalize_resultant(fingerprint)
+    if vector.shape != (384,) or not np.isfinite(vector).all() or not vector.any():
+        raise ValueError("Expected a nonzero finite 384-dimensional fingerprint")
+    return vector
 
-    return labels, c0, c1
+
+def compute_resultant_cohesion(resultant, count: int) -> float:
+    return float(np.linalg.norm(resultant) / count) if count else 0.0
+
+
+def compute_welford_from_similarities(similarities) -> tuple[int, float, float]:
+    stats = (0, 0.0, 0.0)
+    for similarity in similarities:
+        stats = update_welford(*stats, float(similarity))
+    return stats
+
+
+def select_best_candidate_shard(candidates):
+    best = None
+    best_score = -math.inf
+    for shard in candidates:
+        score = float(shard["similarity"])
+        threshold = compute_adaptive_threshold(
+            shard["simCount"], shard["simMean"], shard["simM2"]
+        )
+        if score >= threshold and score > best_score:
+            best = shard
+            best_score = score
+    return best

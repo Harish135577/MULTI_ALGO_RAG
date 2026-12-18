@@ -1,18 +1,31 @@
+from __future__ import annotations
+
 import logging
-from sentence_transformers import SentenceTransformer
-from analyzer import analyze_document, DocumentProfile, QuarantineError
-from ucel import extract_with_ucel
+from functools import cache
+from threading import Lock
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from analyzer import DocumentProfile
 
 logger = logging.getLogger("ingestion")
+_model_lock = Lock()
 
-# Load local 384-dim embedding model once at startup
-embedder = SentenceTransformer("all-MiniLM-L6-v2")
+
+@cache
+def _embedding_model():
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer("all-MiniLM-L6-v2")
 
 
 def analyze_and_extract(file_bytes: bytes, filename: str) -> tuple[str, DocumentProfile]:
     """
     Runs the full DIA -> UCEL pipeline and returns (sanitized_text, profile).
     """
+    from analyzer import analyze_document
+    from ucel import extract_with_ucel
+
     profile = analyze_document(file_bytes, filename)
     logger.info(
         f"[DIA] {filename} -> Level={profile.level}, Path={profile.recommended_path}, "
@@ -22,46 +35,34 @@ def analyze_and_extract(file_bytes: bytes, filename: str) -> tuple[str, Document
     return text, profile
 
 
-def extract_text(file_bytes: bytes, filename: str) -> str:
-    """
-    Backwards-compatible entry point used by main.py.
-    Converts QuarantineError to ValueError so existing HTTP 400 handlers catch it cleanly.
-    """
-    try:
-        text, _ = analyze_and_extract(file_bytes, filename)
-        return text
-    except QuarantineError as e:
-        raise ValueError(str(e))
-
-
-def chunk_text(text: str, chunk_size: int = 500, overlap: int = 80) -> list[str]:
-    """
-    Sanitizes NUL bytes and splits text into overlapping word chunks
-    while preserving short 1-page documents.
-    """
+def chunk_text(text: str, chunk_size: int = 180, overlap: int = 32) -> list[str]:
+    if not 0 <= overlap < chunk_size:
+        raise ValueError("Overlap must be nonnegative and smaller than the chunk size")
     cleaned = text.replace("\x00", "").strip()
-    if not cleaned:
-        return []
-
     words = cleaned.split()
     if len(words) <= chunk_size:
-        return [cleaned]
+        return [cleaned] if words else []
 
     chunks = []
     start = 0
-    while start < len(words):
+    while start + chunk_size < len(words):
         end = start + chunk_size
-        chunk = " ".join(words[start:end]).strip()
-        if chunk:
-            chunks.append(chunk)
-        if end >= len(words):
-            break
-        start += chunk_size - overlap
+        earliest = max(start + overlap + 1, end - 24)
+        for boundary in range(end, earliest - 1, -1):
+            if words[boundary - 1].rstrip("\"’”')]}").endswith((".", "!", "?")):
+                end = boundary
+                break
+        chunks.append(" ".join(words[start:end]))
+        start = end - overlap
+    chunks.append(" ".join(words[start:]))
     return chunks
 
 
 def generate_embeddings(texts: list[str]) -> list[list[float]]:
     if not texts:
         return []
-    vectors = embedder.encode(texts, batch_size=32, normalize_embeddings=True)
+    # Concurrent first uploads must not initialize multiple copies of the model.
+    with _model_lock:
+        model = _embedding_model()
+    vectors = model.encode(texts, batch_size=32, normalize_embeddings=True)
     return [vec.tolist() for vec in vectors]
