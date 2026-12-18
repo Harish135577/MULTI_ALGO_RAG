@@ -30,23 +30,14 @@ def normalize_vector(vec: np.ndarray) -> np.ndarray:
 def run_spherical_two_means(
     vectors: List[np.ndarray], max_iters: int = 15
 ) -> Tuple[List[int], np.ndarray, np.ndarray]:
-    """
-    Deterministic Spherical 2-Means clustering.
-    Picks the two most semantically distant documents as initial seeds,
-    then partitions documents into two cohesive clusters (0 and 1).
-    """
+    """Initialize by two farthest-point passes over unit vectors."""
     n = len(vectors)
-    matrix = np.vstack([normalize_vector(v) for v in vectors])
-
-    # Find the pair of documents with the lowest cosine similarity as initial seeds
-    sim_matrix = matrix @ matrix.T
-    min_sim = 2.0
-    seed_a, seed_b = 0, 1
-    for i in range(n):
-        for j in range(i + 1, n):
-            if sim_matrix[i, j] < min_sim:
-                min_sim = float(sim_matrix[i, j])
-                seed_a, seed_b = i, j
+    matrix = np.asarray(vectors)
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    matrix = matrix / np.maximum(norms, 1e-12)
+    direction = normalize_vector(matrix.mean(axis=0))
+    seed_a = int(np.argmin(matrix @ direction))
+    seed_b = int(np.argmin(matrix @ matrix[seed_a]))
 
     c0 = matrix[seed_a].copy()
     c1 = matrix[seed_b].copy()

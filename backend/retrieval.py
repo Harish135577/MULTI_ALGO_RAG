@@ -172,24 +172,6 @@ def run_gas2_retrieval(
     return results, trace
 
 
-def retrieve_relevant_chunks(
-    conn,
-    query: str,
-    rack_ids: Optional[List[str]] = None,
-    shard_ids: Optional[List[str]] = None,
-    top_k: int = 5,
-) -> List[Dict]:
-    """Return retrieved chunks without the routing trace."""
-    chunks, _ = run_gas2_retrieval(
-        conn=conn,
-        query=query,
-        rack_ids=rack_ids,
-        shard_ids=shard_ids,
-        top_k=top_k,
-    )
-    return chunks
-
-
 def synthesize_grounded_answer(
     query: str,
     chunks: List[Dict],

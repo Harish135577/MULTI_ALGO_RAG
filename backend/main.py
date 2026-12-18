@@ -25,7 +25,7 @@ from core.contracts import CompatibilityLevel, ErrorCategory, PipelineState
 from core.orchestrator import RunStatus
 from crawler import crawl_rack
 from cskg import (
-    ensure_cskg_tables,
+    rebuild_shard_entities,
     register_shard_entities,
     update_cskg_edges_for_shard,
     get_full_cskg,
@@ -183,7 +183,7 @@ def update_shard(shard_id: str, payload: ShardUpdate):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM knowledge_shards WHERE id = %s;", (shard_id,))
+            cur.execute("SELECT * FROM knowledge_shards WHERE id = %s FOR UPDATE;", (shard_id,))
             existing = cur.fetchone()
             if not existing:
                 raise HTTPException(status_code=404, detail="Shard not found.")
@@ -250,38 +250,71 @@ def delete_quarantine_item(item_id: str):
         conn.close()
 
 
+def lock_shards(cur, shard_ids):
+    # Copies and merges must acquire the same locks in the same order.
+    cur.execute(
+        '''SELECT id, title, "isEncrypted", xmin AS version, centroid::text AS c_text
+           FROM knowledge_shards WHERE id = ANY(%s) ORDER BY id FOR UPDATE''',
+        (sorted(set(shard_ids)),),
+    )
+    return {row["id"]: row for row in cur.fetchall()}
+
+
+def check_manual_target(cur, shard_id, content_hash, *, lock=False):
+    if lock:
+        shard = lock_shards(cur, [shard_id]).get(shard_id)
+    else:
+        cur.execute('SELECT id, "isEncrypted" FROM knowledge_shards WHERE id = %s', (shard_id,))
+        shard = cur.fetchone()
+    if not shard:
+        raise HTTPException(status_code=404, detail="Shard ID not found.")
+    if shard["isEncrypted"]:
+        raise HTTPException(status_code=403, detail="Unlock the shard before uploading documents.")
+
+    cur.execute(
+        'SELECT filename FROM documents WHERE "shardId" = %s AND "contentHash" = %s LIMIT 1',
+        (shard_id, content_hash),
+    )
+    duplicate = cur.fetchone()
+    if duplicate:
+        raise HTTPException(
+            status_code=409,
+            detail=f'Duplicate skipped: "{duplicate["filename"]}" already exists in this shard.',
+        )
+
+
+def store_chunks(cur, doc_id, shard_id, chunks, embeddings, entities, now):
+    rows = []
+    for index, (content, vector) in enumerate(zip(chunks, embeddings, strict=True)):
+        metadata = json.dumps({"entities": entities}) if index == 0 else "{}"
+        rows.append((str(uuid.uuid4()), doc_id, shard_id, index, content, vec_to_pg(vector), metadata, now))
+    execute_values(
+        cur,
+        '''INSERT INTO document_chunks
+           (id, "documentId", "shardId", "chunkIndex", content, embedding, metadata, "createdAt")
+           VALUES %s''',
+        rows,
+        template="(%s, %s, %s, %s, %s, %s::vector, %s::jsonb, %s)",
+    )
+
+
 @app.post("/api/ingest/upload")
 async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...)):
     file_bytes = await file.read()
-    filename = file.filename or "untitled.txt"
+    return await asyncio.to_thread(ingest_manual, shard_id, file.filename or "untitled.txt", file_bytes)
+
+
+def ingest_manual(shard_id: str, filename: str, file_bytes: bytes):
     file_ext = filename.lower().split(".")[-1]
     file_size = len(file_bytes)
     content_hash = compute_file_hash(file_bytes)
 
     conn = get_db_connection()
     try:
-        # 1. Verify shard exists & block duplicate files before running DIA/UCEL
         with conn.cursor() as cur:
-            cur.execute('SELECT id FROM knowledge_shards WHERE id = %s;', (shard_id,))
-            if not cur.fetchone():
-                raise HTTPException(status_code=404, detail="Shard ID not found.")
+            check_manual_target(cur, shard_id, content_hash)
+        conn.commit()
 
-            cur.execute(
-                '''
-                SELECT filename FROM documents
-                WHERE "shardId" = %s AND "contentHash" = %s
-                LIMIT 1;
-                ''',
-                (shard_id, content_hash)
-            )
-            dup = cur.fetchone()
-            if dup:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f'Duplicate skipped: "{dup["filename"]}" already exists in this shard.'
-                )
-
-        # 2. Run DIA + UCEL Extraction
         t0 = time.perf_counter()
         try:
             raw_text, profile = analyze_and_extract(file_bytes, filename)
@@ -305,6 +338,8 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
         now = datetime.now(timezone.utc)
 
         with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (content_hash,))
+            check_manual_target(cur, shard_id, content_hash, lock=True)
             cur.execute(
                 '''
                 INSERT INTO documents
@@ -314,17 +349,7 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
                 (doc_id, shard_id, filename, file_ext, file_size, content_hash, vec_to_pg(doc_vector), profile.level, now)
             )
 
-            chunk_rows = [
-                (str(uuid.uuid4()), doc_id, shard_id, idx, content, vec_to_pg(vector), now)
-                for idx, (content, vector) in enumerate(zip(chunks, embeddings))
-            ]
-            execute_values(
-                cur,
-                'INSERT INTO document_chunks (id, "documentId", "shardId", "chunkIndex", content, embedding, "createdAt") VALUES %s;',
-                chunk_rows,
-                template="(%s, %s, %s, %s, %s, %s::vector, %s)"
-            )
-
+            store_chunks(cur, doc_id, shard_id, chunks, embeddings, fingerprint["entities"], now)
             record_addition(cur, shard_id, doc_vector, now)
             log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, 0.0, len(chunks))
 
@@ -350,7 +375,7 @@ async def upload_document(shard_id: str = Form(...), file: UploadFile = File(...
 def repair_legacy_shards(cur, now):
     cur.execute(
         '''SELECT id FROM knowledge_shards WHERE "isEncrypted" = false
-           AND ("resultant" IS NULL OR centroid IS NULL)'''
+           AND ("resultant" IS NULL OR centroid IS NULL) ORDER BY id FOR UPDATE'''
     )
     for shard in cur.fetchall():
         reconcile_shard(cur, shard["id"], now)
@@ -359,71 +384,87 @@ def repair_legacy_shards(cur, now):
 @app.post("/api/ingest/auto-upload")
 async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create_shards: bool = Form(True)):
     results = []
+    for file in files:
+        file_bytes = await file.read()
+        result = await asyncio.to_thread(
+            ingest_auto, file.filename or "untitled.txt", file_bytes, auto_create_shards
+        )
+        results.append(result)
+    return {"status": "completed", "processed": len(results), "results": results}
+
+
+def auto_duplicate(cur, filename, content_hash):
+    cur.execute(
+        '''
+        SELECT d.id, s.title AS shard_title, s.id AS shard_id
+        FROM documents d JOIN knowledge_shards s ON d."shardId" = s.id
+        WHERE d."contentHash" = %s LIMIT 1;
+        ''',
+        (content_hash,)
+    )
+    dup = cur.fetchone()
+    if dup:
+        return {
+            "filename": filename,
+            "action": "SKIPPED_DUPLICATE",
+            "shard_id": dup["shard_id"],
+            "shard_title": dup["shard_title"],
+            "confidence": 1.0,
+            "chunks_stored": 0
+        }
+
+
+def ingest_auto(filename: str, file_bytes: bytes, auto_create_shards: bool):
+    file_ext = filename.lower().split(".")[-1]
+    file_size = len(file_bytes)
+    content_hash = compute_file_hash(file_bytes)
     conn = get_db_connection()
+
     try:
-        for file in files:
-            file_bytes = await file.read()
-            filename = file.filename or "untitled.txt"
-            file_ext = filename.lower().split(".")[-1]
-            file_size = len(file_bytes)
-            content_hash = compute_file_hash(file_bytes)
+        with conn.cursor() as cur:
+            duplicate = auto_duplicate(cur, filename, content_hash)
+            if duplicate:
+                return duplicate
+            conn.commit()
+            t_ext = time.perf_counter()
+            try:
+                raw_text, profile = analyze_and_extract(file_bytes, filename)
+            except QuarantineError as qe:
+                log_quarantine(cur, filename, file_ext, file_size, qe.reason)
+                conn.commit()
+                return {
+                    "filename": filename,
+                    "action": "QUARANTINED_L4",
+                    "error": qe.reason,
+                    "confidence": 0.0,
+                    "chunks_stored": 0
+                }
+            ext_ms = (time.perf_counter() - t_ext) * 1000.0
+            ocr_pages = profile.page_strategies.count("OCR") if profile.page_strategies else (1 if profile.recommended_path == "OCR" else 0)
+
+            chunks = chunk_text(raw_text)
+            if not chunks:
+                return {"filename": filename, "action": "FAILED", "error": "No readable text.", "confidence": 0.0, "chunks_stored": 0}
+
+            chunk_embeddings = generate_embeddings(chunks)
+            t_route = time.perf_counter()
+            fp_result = compute_semantic_fingerprint(filename, file_ext, raw_text)
+            fingerprint_vec = canonical_document_vector(fp_result["vector"])
+            fp_pg = vec_to_pg(fingerprint_vec)
+
             now = datetime.now(timezone.utc)
+            repair_legacy_shards(cur, now)
+            conn.commit()
 
-            with conn.cursor() as cur:
-                # 1. Deduplication Check
-                cur.execute(
-                    '''
-                    SELECT d.id, s.title AS shard_title, s.id AS shard_id
-                    FROM documents d JOIN knowledge_shards s ON d."shardId" = s.id
-                    WHERE d."contentHash" = %s LIMIT 1;
-                    ''',
-                    (content_hash,)
-                )
-                dup = cur.fetchone()
-                if dup:
-                    results.append({
-                        "filename": filename,
-                        "action": "SKIPPED_DUPLICATE",
-                        "shard_id": dup["shard_id"],
-                        "shard_title": dup["shard_title"],
-                        "confidence": 1.0,
-                        "chunks_stored": 0
-                    })
-                    continue
-
-                # 2. DIA + UCEL Extraction (Zero-Crash L4 Quarantine)
-                t_ext = time.perf_counter()
-                try:
-                    raw_text, profile = analyze_and_extract(file_bytes, filename)
-                except QuarantineError as qe:
-                    log_quarantine(cur, filename, file_ext, file_size, qe.reason)
-                    conn.commit()
-                    results.append({
-                        "filename": filename,
-                        "action": "QUARANTINED_L4",
-                        "error": qe.reason,
-                        "confidence": 0.0,
-                        "chunks_stored": 0
-                    })
-                    continue
-                ext_ms = (time.perf_counter() - t_ext) * 1000.0
-                ocr_pages = profile.page_strategies.count("OCR") if profile.page_strategies else (1 if profile.recommended_path == "OCR" else 0)
-
-                chunks = chunk_text(raw_text)
-                if not chunks:
-                    results.append({"filename": filename, "action": "FAILED", "error": "No readable text.", "confidence": 0.0, "chunks_stored": 0})
-                    continue
-
-                t_route = time.perf_counter()
-                fp_result = compute_semantic_fingerprint(filename, file_ext, raw_text)
-                fingerprint_vec = canonical_document_vector(fp_result["vector"])
-                fp_pg = vec_to_pg(fingerprint_vec)
-
-                repair_legacy_shards(cur, now)
+            for _ in range(3):
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (content_hash,))
+                duplicate = auto_duplicate(cur, filename, content_hash)
+                if duplicate:
+                    return duplicate
 
                 cur.execute(
                     '''
-                    SELECT id, title, "simCount", "simMean", "simM2",
+                    SELECT id, title, xmin AS version, "simCount", "simMean", "simM2",
                            1 - (centroid <=> %s::vector) AS similarity
                     FROM knowledge_shards
                     WHERE "isEncrypted" = false AND centroid IS NOT NULL
@@ -435,94 +476,98 @@ async def auto_upload_documents(files: List[UploadFile] = File(...), auto_create
                 )
                 candidates = cur.fetchall()
                 best_match = select_best_candidate_shard(candidates)
-                route_ms = (time.perf_counter() - t_route) * 1000.0
+                if not best_match:
+                    break
+                target_shard_id = best_match["id"]
+                locked = lock_shards(cur, [target_shard_id]).get(target_shard_id)
+                if locked and not locked["isEncrypted"] and locked["version"] == best_match["version"]:
+                    break
+                # Release the old target before reranking against the committed prototype.
+                conn.rollback()
+            else:
+                return {
+                    "filename": filename,
+                    "action": "FAILED",
+                    "error": "Shard routing changed repeatedly. Retry this file.",
+                    "confidence": 0.0,
+                    "chunks_stored": 0,
+                }
+            route_ms = (time.perf_counter() - t_route) * 1000.0
 
-                if best_match:
-                    target_shard_id = best_match["id"]
-                    target_shard_title = best_match["title"]
-                    confidence = round(float(best_match["similarity"]), 4)
-                    routing_status = "AUTO_ROUTED" if confidence >= HIGH_CONFIDENCE else "NEEDS_REVIEW"
+            if best_match:
+                target_shard_title = best_match["title"]
+                confidence = round(float(best_match["similarity"]), 4)
+                routing_status = "AUTO_ROUTED" if confidence >= HIGH_CONFIDENCE else "NEEDS_REVIEW"
 
-                elif auto_create_shards:
-                    new_title, new_category = infer_topic_label(filename, raw_text)
-                    target_shard_id = str(uuid.uuid4())
-                    target_shard_title = new_title
-                    confidence = 1.0
-                    routing_status = "AUTO_CREATED_SHARD"
+            elif auto_create_shards:
+                new_title, new_category = infer_topic_label(filename, raw_text)
+                target_shard_id = str(uuid.uuid4())
+                target_shard_title = new_title
+                confidence = 1.0
+                routing_status = "AUTO_CREATED_SHARD"
 
-                    cur.execute(
-                        '''
-                        INSERT INTO knowledge_shards
-                        (id, title, category, "docCount", "storageSize", "syncStatus", "isEncrypted", centroid, "resultant", "simCount", "simMean", "simM2", "createdAt", "updatedAt")
-                        VALUES (%s, %s, %s, 0, '0 MB', 'Synced', false, %s::vector, %s::vector, 0, 0.0, 0.0, %s, %s);
-                        ''',
-                        (target_shard_id, new_title, new_category, fp_pg, vec_to_pg(np.zeros(384)), now, now)
-                    )
-                else:
-                    results.append({
-                        "filename": filename,
-                        "action": "UNASSIGNED_LOW_CONFIDENCE",
-                        "confidence": round(float(candidates[0]["similarity"]), 4) if candidates else 0.0,
-                        "chunks_stored": 0
-                    })
-                    continue
-
-                chunk_embeddings = generate_embeddings(chunks)
-                doc_id = str(uuid.uuid4())
                 cur.execute(
                     '''
-                    INSERT INTO documents
-                    (id, "shardId", filename, "fileType", "fileSize", "contentHash", "docVector", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
-                    VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s, 'SYNCED', %s);
+                    INSERT INTO knowledge_shards
+                    (id, title, category, "docCount", "storageSize", "syncStatus", "isEncrypted", centroid, "resultant", "simCount", "simMean", "simM2", "createdAt", "updatedAt")
+                    VALUES (%s, %s, %s, 0, '0 MB', 'Synced', false, %s::vector, %s::vector, 0, 0.0, 0.0, %s, %s);
                     ''',
-                    (doc_id, target_shard_id, filename, file_ext, file_size, content_hash, fp_pg, confidence, routing_status, profile.level, now)
+                    (target_shard_id, new_title, new_category, fp_pg, vec_to_pg(np.zeros(384)), now, now)
                 )
-
-                chunk_rows = [
-                    (str(uuid.uuid4()), doc_id, target_shard_id, idx, content, vec_to_pg(vector), now)
-                    for idx, (content, vector) in enumerate(zip(chunks, chunk_embeddings))
-                ]
-                execute_values(
-                    cur,
-                    'INSERT INTO document_chunks (id, "documentId", "shardId", "chunkIndex", content, embedding, "createdAt") VALUES %s;',
-                    chunk_rows,
-                    template="(%s, %s, %s, %s, %s, %s::vector, %s)"
-                )
-
-                record_addition(cur, target_shard_id, fingerprint_vec, now)
-                log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, route_ms, len(chunks))
-
-                split_info = maybe_split_shard(cur, target_shard_id, now)
-                other_shard_id = None
-                if split_info:
-                    child_id = split_info["new_shard_id"]
-                    cur.execute('SELECT "shardId" FROM documents WHERE id = %s', (doc_id,))
-                    if cur.fetchone()["shardId"] == child_id:
-                        other_shard_id = target_shard_id
-                        target_shard_id = child_id
-                        target_shard_title = split_info["new_shard_title"]
-                    else:
-                        other_shard_id = child_id
-                register_shard_entities(cur, target_shard_id, fp_result["entities"])
-                cskg_edges = update_cskg_edges_for_shard(cur, target_shard_id)
-                if other_shard_id:
-                    update_cskg_edges_for_shard(cur, other_shard_id)
-                conn.commit()
-
-                results.append({
+            else:
+                return {
                     "filename": filename,
-                    "action": routing_status,
-                    "dia_level": profile.level,
-                    "shard_id": target_shard_id,
-                    "shard_title": target_shard_title,
-                    "confidence": confidence,
-                    "chunks_stored": len(chunks),
-                    "entities_detected": fp_result["entities"][:8],
-                    "shard_evolved": split_info,
-                    "cskg_links_updated": len(cskg_edges),
-                })
+                    "action": "UNASSIGNED_LOW_CONFIDENCE",
+                    "confidence": round(float(candidates[0]["similarity"]), 4) if candidates else 0.0,
+                    "chunks_stored": 0
+                }
 
-        return {"status": "completed", "processed": len(results), "results": results}
+            doc_id = str(uuid.uuid4())
+            cur.execute(
+                '''
+                INSERT INTO documents
+                (id, "shardId", filename, "fileType", "fileSize", "contentHash", "docVector", "routingConfidence", "routingStatus", "diaLevel", status, "createdAt")
+                VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s, 'SYNCED', %s);
+                ''',
+                (doc_id, target_shard_id, filename, file_ext, file_size, content_hash, fp_pg, confidence, routing_status, profile.level, now)
+            )
+
+            store_chunks(cur, doc_id, target_shard_id, chunks, chunk_embeddings, fp_result["entities"], now)
+            record_addition(cur, target_shard_id, fingerprint_vec, now)
+            log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, route_ms, len(chunks))
+
+            split_info = maybe_split_shard(cur, target_shard_id, now)
+            other_shard_id = None
+            if split_info:
+                child_id = split_info["new_shard_id"]
+                cur.execute('SELECT "shardId" FROM documents WHERE id = %s', (doc_id,))
+                if cur.fetchone()["shardId"] == child_id:
+                    other_shard_id = target_shard_id
+                    target_shard_id = child_id
+                    target_shard_title = split_info["new_shard_title"]
+                else:
+                    other_shard_id = child_id
+                rebuild_shard_entities(cur, target_shard_id)
+                rebuild_shard_entities(cur, other_shard_id)
+            else:
+                register_shard_entities(cur, target_shard_id, fp_result["entities"])
+            cskg_edges = update_cskg_edges_for_shard(cur, target_shard_id)
+            if other_shard_id:
+                update_cskg_edges_for_shard(cur, other_shard_id)
+            conn.commit()
+
+            return {
+                "filename": filename,
+                "action": routing_status,
+                "dia_level": profile.level,
+                "shard_id": target_shard_id,
+                "shard_title": target_shard_title,
+                "confidence": confidence,
+                "chunks_stored": len(chunks),
+                "entities_detected": fp_result["entities"][:8],
+                "shard_evolved": split_info,
+                "cskg_links_updated": len(cskg_edges),
+            }
     finally:
         conn.close()
 
@@ -539,6 +584,7 @@ def rebalance_shards():
     try:
         with conn.cursor() as cur:
             repair_legacy_shards(cur, now)
+            conn.commit()
             cur.execute(
                 '''
                 SELECT id, title, "docCount", centroid::text AS c_text
@@ -562,6 +608,16 @@ def rebalance_shards():
                     if sim >= MERGE_THRESHOLD:
                         keep_id = shards[i]["id"]
                         drop_id = shards[j]["id"]
+                        locked = lock_shards(cur, [keep_id, drop_id])
+                        if len(locked) != 2 or any(row["isEncrypted"] or not row["c_text"] for row in locked.values()):
+                            conn.commit()
+                            continue
+                        vi = parse_pg_vector(locked[keep_id]["c_text"])
+                        vj = parse_pg_vector(locked[drop_id]["c_text"])
+                        sim = float(np.dot(vi, vj) / max(np.linalg.norm(vi) * np.linalg.norm(vj), 1e-12))
+                        if sim < MERGE_THRESHOLD:
+                            conn.commit()
+                            continue
                         # Preserve both documents when the shards share a dedup key.
                         cur.execute(
                             '''UPDATE documents d SET "contentHash" = NULL
@@ -575,6 +631,9 @@ def rebalance_shards():
                         cur.execute('UPDATE document_chunks SET "shardId" = %s WHERE "shardId" = %s;', (keep_id, drop_id))
                         cur.execute("DELETE FROM knowledge_shards WHERE id = %s;", (drop_id,))
                         vi = reconcile_shard(cur, keep_id, now)
+                        rebuild_shard_entities(cur, keep_id)
+                        update_cskg_edges_for_shard(cur, keep_id)
+                        conn.commit()
                         removed.add(drop_id)
                         merged_pairs.append({"kept": shards[i]["title"], "merged": shards[j]["title"], "similarity": round(sim, 4)})
             conn.commit()
@@ -614,13 +673,18 @@ def delete_document(document_id: str):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute('DELETE FROM documents WHERE id = %s RETURNING "shardId";', (document_id,))
-            deleted = cur.fetchone()
-            if not deleted:
+            cur.execute('SELECT "shardId" FROM documents WHERE id = %s', (document_id,))
+            document = cur.fetchone()
+            if not document:
                 raise HTTPException(status_code=404, detail="Document not found.")
-
-            shard_id = deleted["shardId"]
+            shard_id = document["shardId"]
+            lock_shards(cur, [shard_id])
+            cur.execute('DELETE FROM documents WHERE id = %s AND "shardId" = %s', (document_id, shard_id))
+            if not cur.rowcount:
+                raise HTTPException(status_code=409, detail="Document moved or was deleted. Retry.")
             reconcile_shard(cur, shard_id, now)
+            rebuild_shard_entities(cur, shard_id)
+            update_cskg_edges_for_shard(cur, shard_id)
             conn.commit()
         return {"status": "deleted", "document_id": document_id, "shard_id": shard_id}
     finally:
@@ -639,9 +703,13 @@ def copy_document(document_id: str, payload: DocumentCopyRequest):
             if not src_doc:
                 raise HTTPException(status_code=404, detail="Source document not found.")
 
-            cur.execute("SELECT id FROM knowledge_shards WHERE id = %s;", (target_shard_id,))
-            if not cur.fetchone():
+            locked = lock_shards(cur, [src_doc["shardId"], target_shard_id])
+            if target_shard_id not in locked:
                 raise HTTPException(status_code=404, detail="Target shard not found.")
+            cur.execute('SELECT id FROM documents WHERE id = %s AND "shardId" = %s',
+                        (document_id, src_doc["shardId"]))
+            if not cur.fetchone():
+                raise HTTPException(status_code=409, detail="Document moved or was deleted. Retry.")
 
             new_filename = src_doc["filename"]
             if target_shard_id == src_doc["shardId"]:
@@ -662,24 +730,26 @@ def copy_document(document_id: str, payload: DocumentCopyRequest):
             )
 
             cur.execute(
-                'SELECT "chunkIndex", content, embedding::text AS emb FROM document_chunks WHERE "documentId" = %s ORDER BY "chunkIndex" ASC;',
+                'SELECT "chunkIndex", content, embedding::text AS emb, metadata::text AS metadata FROM document_chunks WHERE "documentId" = %s ORDER BY "chunkIndex" ASC;',
                 (document_id,)
             )
             src_chunks = cur.fetchall()
             if src_chunks:
                 chunk_rows = [
-                    (str(uuid.uuid4()), new_doc_id, target_shard_id, c["chunkIndex"], c["content"], c["emb"], now)
+                    (str(uuid.uuid4()), new_doc_id, target_shard_id, c["chunkIndex"], c["content"], c["emb"], c["metadata"], now)
                     for c in src_chunks
                 ]
                 execute_values(
                     cur,
-                    'INSERT INTO document_chunks (id, "documentId", "shardId", "chunkIndex", content, embedding, "createdAt") VALUES %s;',
+                    'INSERT INTO document_chunks (id, "documentId", "shardId", "chunkIndex", content, embedding, metadata, "createdAt") VALUES %s;',
                     chunk_rows,
-                    template="(%s, %s, %s, %s, %s, %s::vector, %s)"
+                    template="(%s, %s, %s, %s, %s, %s::vector, %s::jsonb, %s)"
                 )
 
             vector = parse_pg_vector(src_doc["docVector"]) if src_doc["docVector"] else None
             record_addition(cur, target_shard_id, vector, now)
+            rebuild_shard_entities(cur, target_shard_id)
+            update_cskg_edges_for_shard(cur, target_shard_id)
             conn.commit()
 
         return {"status": "copied", "new_document_id": new_doc_id, "target_shard_id": target_shard_id, "filename": new_filename, "chunks_copied": len(src_chunks)}

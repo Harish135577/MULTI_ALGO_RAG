@@ -47,43 +47,10 @@ def _keywords(text: str) -> list[str]:
     return keywords
 
 
-def build_semantic_fingerprint(filename: str, raw_text: str) -> str:
-    """Combine the title, opening, highest-scoring middle sentences, and ending."""
-    clean_name = re.sub(r"[_\-\.]+", " ", filename.rsplit(".", 1)[0])
-    words = raw_text.split()
-    if len(words) <= 450:
-        return f"Title: {clean_name}\n{raw_text}"
-
-    head = " ".join(words[:200])
-    tail = " ".join(words[-100:])
-    middle_text = " ".join(words[200:-100])
-
-    frequencies = Counter(_keywords(middle_text))
-    scored = []
-    for sentence in re.split(r"(?<=[.!?])\s+", middle_text):
-        if len(sentence.split()) < 5:
-            continue
-        sentence = sentence.strip()
-        tokens = _keywords(sentence)
-        score = sum(frequencies[token] for token in tokens) / max(1, len(tokens))
-        scored.append((score, sentence))
-
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    salient_words = []
-    for _, sentence in scored:
-        salient_words.extend(sentence.split())
-        if len(salient_words) >= 150:
-            break
-    salient = " ".join(salient_words[:150])
-
-    return f"Title: {clean_name}\n{head}\n{salient}\n{tail}"
-
-
 def generate_shard_centroid_from_text(text: str) -> list[float]:
-    from ingestion import embedder
+    from ingestion import generate_embeddings
 
-    vec = embedder.encode([text], normalize_embeddings=True)[0]
-    return vec.tolist()
+    return generate_embeddings([text])[0]
 
 
 def infer_topic_label(filename: str, raw_text: str) -> tuple[str, str]:
@@ -166,38 +133,3 @@ def select_best_candidate_shard(candidates):
             best = shard
             best_score = score
     return best
-
-
-def spherical_two_means(
-    vectors: np.ndarray, max_iter: int = 20,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return binary cluster labels and both centroids using spherical two-means."""
-    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    X = vectors / np.maximum(norms, 1e-12)
-
-    # Seed from the farthest points to keep shard splits reproducible.
-    mean_v = np.mean(X, axis=0)
-    mean_v /= max(np.linalg.norm(mean_v), 1e-12)
-    idx_a = int(np.argmin(X @ mean_v))
-    idx_b = int(np.argmin(X @ X[idx_a]))
-
-    c0 = X[idx_a].copy()
-    c1 = X[idx_b].copy()
-    labels = np.zeros(len(X), dtype=int)
-
-    for _ in range(max_iter):
-        sim0 = X @ c0
-        sim1 = X @ c1
-        new_labels = (sim1 > sim0).astype(int)
-        if np.array_equal(new_labels, labels):
-            break
-        labels = new_labels
-
-        if np.any(labels == 0):
-            c0 = np.mean(X[labels == 0], axis=0)
-            c0 /= max(np.linalg.norm(c0), 1e-12)
-        if np.any(labels == 1):
-            c1 = np.mean(X[labels == 1], axis=0)
-            c1 /= max(np.linalg.norm(c1), 1e-12)
-
-    return labels, c0, c1
