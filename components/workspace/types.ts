@@ -23,12 +23,25 @@ export interface MountedSource {
   name: string;
 }
 
-export interface ChatRequest {
+export interface ProviderPreset {
+  id: string;
+  display_name: string;
+  default_base_url: string | null;
+  requires_api_key: boolean;
+  env_key_configured: boolean;
+}
+
+export interface ModelSelection {
+  online: boolean;
+  model: string;
+  llm_provider: string;
+  llm_base_url?: string;
+}
+
+export interface ChatRequest extends ModelSelection {
   query: string;
   rack_ids: string[];
   shard_ids: string[];
-  model: string;
-  online: boolean;
   top_k: 5;
 }
 
@@ -37,7 +50,14 @@ export interface SubmittedRequest extends ChatRequest {
   include_pase_meta: true;
 }
 
-export interface PaseMeta extends Partial<PipelineConfig> {
+interface SynthesisDetails {
+  provider?: string | null;
+  fallback_used?: boolean;
+  fallback_reason?: string | null;
+  model_used?: string | null;
+}
+
+export interface PaseMeta extends Partial<PipelineConfig>, SynthesisDetails {
   request_id: string;
   state_version: number;
   schema_version: string;
@@ -51,14 +71,11 @@ export interface PaseMeta extends Partial<PipelineConfig> {
     citations_verified: number;
     unverified_citations: string[];
   };
-  trace: {
+  trace: (SynthesisDetails & {
     stage_id: StageId;
     outcome: "committed" | "bypassed" | "degraded" | "failed" | "pending";
     reason: string | null;
-    fallback_used?: boolean;
-    fallback_reason?: string | null;
-    model_used?: string | null;
-  }[];
+  })[];
 }
 
 export interface ChatResponse {
