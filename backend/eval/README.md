@@ -31,7 +31,21 @@ search every chunk. Both ablations reuse the adaptive fingerprint and CSKG row
 as their control. Splits count accepted partitions.
 
 Each document takes its highest chunk score. Ties use document ID. Hybrid scoring
-uses 75% cosine and 25% unique query token coverage as a portable lexical proxy.
+uses 75% cosine and 25% in-memory Okapi BM25 (k1=1.5, b=0.75). For each
+distinct query term, IDF is `ln(1 + (N - df + 0.5) / (df + 0.5))`. N, term
+document frequencies and average length use all indexed chunks at each scale.
+Hybrid scoring divides BM25 by the highest candidate BM25 score for that query,
+with all zeros for no matches. Production lexical ranking uses PostgreSQL
+`ts_rank`, so lexical rankings can differ.
+
+For M active shards, the automatic primary limit is zero for M <= 0 and
+`min(M, max(2, min(8, ceil(log2(max(2, M))) - 1)))` otherwise. This O(log M)
+fan-out allows six primary shards at M=70. Automatic routing keeps the nearest
+shard and requires cosine similarity rounded to four decimals of at least 0.20
+for additional shards. An explicit routing `top_k` takes that many nearest
+available shards. Retrieval result limits are independent. CSKG adds at most
+two distinct one-hop neighbors across all primary shards.
+
 Shard recall counts queries with at least one relevant document in the search
 space before ranking. Reduction percentages average the fraction skipped per query.
 Latency includes routing, candidate scoring and ranking, excluding embedding,
@@ -45,9 +59,10 @@ backend/venv/bin/python -m backend.eval.run_eval --embedder deterministic \
   --export-csv results.csv --export-latex results.tex
 ```
 
-RRF uses the production fusion function with k=60 on dense and positive lexical
-matches. Each branch takes up to max(80, largest requested K) chunks. MMR uses
-70% relevance relative to the best fused score and subtracts 30% maximum cosine
+RRF uses the production fusion function with k=60, dense weight 1.0 and
+lexical weight 0.35. It sums `weight / (60 + rank)` using one-based dense
+ranks and raw positive BM25 ranks. Each branch takes up to max(80, largest
+requested K) chunks. MMR uses 70% relevance relative to the best fused score and subtracts 30% maximum cosine
 similarity to already selected documents. The naive preset reuses exhaustive dense.
 The Adaptive preset (`adaptive_cskg_rrf`) applies production text deduplication
 after CSKG + RRF and before document collapse. The separate

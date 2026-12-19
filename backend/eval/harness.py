@@ -2,10 +2,11 @@
 
 import hashlib
 import json
+import math
 import re
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, field
@@ -29,7 +30,7 @@ import evolution
 import router
 from ingestion import chunk_text
 from core.contracts import Evidence
-from core.merge import deduplicate, fuse_evidence_lists
+from core.merge import RRF_DENSE_WEIGHT, RRF_LEXICAL_WEIGHT, deduplicate, fuse_evidence_lists
 
 ABSTAIN_BELOW = 0.20
 MMR_LAMBDA = 0.70
@@ -187,12 +188,19 @@ def graph_edges(shards, entities):
     return graph
 
 
-def route(vector, centroids, graph):
+def route(
+    vector: np.ndarray, centroids: np.ndarray, graph: dict[int, list[tuple[float, int]]] | None,
+    *, top_k: int | None = None,
+) -> list[int]:
+    limit = router.compute_adaptive_shard_k(len(centroids)) if top_k is None else top_k
+    if limit <= 0:
+        return []
     scores = centroids @ vector
-    nearest = np.argsort(-scores, kind="stable")[:2]
-    seeds = [int(nearest[0])]
-    if len(nearest) > 1 and round(float(scores[nearest[1]]), 4) >= 0.20:
-        seeds.append(int(nearest[1]))
+    nearest = np.argsort(-scores, kind="stable")[:limit]
+    seeds = []
+    for index in nearest:
+        if top_k is not None or not seeds or round(float(scores[index]), 4) >= 0.20:
+            seeds.append(int(index))
     if graph is None:
         return seeds
     weights = {}
@@ -201,6 +209,36 @@ def route(vector, centroids, graph):
             if neighbor not in seeds:
                 weights[neighbor] = max(weight, weights.get(neighbor, 0))
     return seeds + sorted(weights, key=lambda i: (-weights[i], i))[:2]
+
+
+class BM25:
+    k1 = 1.5
+    b = 0.75
+
+    def __init__(self, texts: Sequence[str], chunk_ids: Sequence[range]) -> None:
+        self.counts: dict[int, Counter[str]] = {}
+        frequency: Counter[str] = Counter()
+        lengths: dict[int, int] = {}
+        for group in chunk_ids:
+            for i in group:
+                counts = Counter(tokens(texts[i]))
+                self.counts[i] = counts
+                frequency.update(counts.keys())
+                lengths[i] = counts.total()
+        n = len(lengths)
+        average = sum(lengths.values()) / max(n, 1) or 1.0
+        self.norm = {i: self.k1 * (1 - self.b + self.b * size / average) for i, size in lengths.items()}
+        self.idf = {term: math.log1p((n - df + 0.5) / (df + 0.5)) for term, df in frequency.items()}
+
+    def score(self, chunk_id: int, terms: Sequence[str]) -> float:
+        counts = self.counts[chunk_id]
+        norm = self.norm[chunk_id]
+        score = 0.0
+        for term in terms:
+            tf = counts.get(term, 0)
+            if tf:
+                score += self.idf[term] * tf * (self.k1 + 1) / (tf + norm)
+        return score
 
 
 class Corpus:
@@ -222,11 +260,11 @@ class Corpus:
         self.fingerprints = np.asarray(fingerprints)
         self.texts = texts
         self.chunks = np.asarray(encode(texts))
-        self.terms = [set(tokens(text)) for text in texts]
+        self.bm25 = BM25(texts, self.chunk_ids)
         self.queries = []
         for query in queries:
             vector = np.asarray(sfe.compute_query_fingerprint(query.text))
-            self.queries.append((query, vector, set(tokens(query.text))))
+            self.queries.append((query, vector, tuple(dict.fromkeys(tokens(query.text)))))
 
     def chunk_means(self):
         vectors = []
@@ -247,7 +285,7 @@ def fuse_chunks(corpus, dense, lexical, depth, *, dedup: bool = False):
             content=corpus.texts[i], score=dense[i],
         )
     groups = [[evidence[i] for i in dense_ids], [evidence[i] for i in lexical_ids]]
-    fused = fuse_evidence_lists(groups, rrf_k=RRF_K)
+    fused = fuse_evidence_lists(groups, rrf_k=RRF_K, weights=(RRF_DENSE_WEIGHT, RRF_LEXICAL_WEIGHT))
     if dedup:
         fused = deduplicate(fused)
     return {int(item.chunk_id): item.calibrated_score for item in fused}
@@ -275,13 +313,12 @@ def rank_candidates(corpus, ids, vector, terms, mode, depth):
     if mode == "exhaustive_dense":
         scores = dense
     else:
-        lexical = {}
-        for i in ids:
-            lexical[i] = len(terms & corpus.terms[i]) / max(1, len(terms))
+        lexical = {i: corpus.bm25.score(i, terms) for i in ids}
         if mode in RRF_MODES:
             scores = fuse_chunks(corpus, dense, lexical, depth, dedup=mode == "adaptive_cskg_rrf")
         else:
-            scores = {i: 0.75 * dense[i] + 0.25 * lexical[i] for i in ids}
+            peak = max(lexical.values(), default=0.0) or 1.0
+            scores = {i: 0.75 * dense[i] + 0.25 * lexical[i] / peak for i in ids}
 
     best = {}
     for i in scores:
@@ -416,6 +453,7 @@ def run_scale_sweep(corpus: Corpus, sizes: Sequence[int], seed: int = 42,
         subset.chunk_ids = [corpus.chunk_ids[i] for i in positions]
         subset.fingerprints = corpus.fingerprints[positions]
         start = time.perf_counter_ns()
+        subset.bm25 = BM25(subset.texts, subset.chunk_ids)
         index = Index(subset, subset.fingerprints)
         elapsed = (time.perf_counter_ns() - start) / 1e6
         rows.append({
@@ -466,7 +504,7 @@ def run_evaluation(
         "rrf_k": RRF_K, "branch_depth": max((MIN_BRANCH_DEPTH, *cutoffs)),
         "preset_mapping": PRESETS, "top_k_sweep": list(cutoffs),
         "chunks": len(corpus.chunks), "results": results,
-        "lexical": "unique query token coverage (in-memory approximation of ts_rank)",
+        "lexical": "in-memory Okapi BM25 (k1=1.5, b=0.75)",
     }
     if abstention_sweep:
         report["abstention_sweep"] = operating_points

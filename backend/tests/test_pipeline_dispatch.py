@@ -102,7 +102,7 @@ def test_bypass_and_branch_dispatch(search, monkeypatch, mounts, algorithms, den
     assert fuse.call_count == dense * lexical
     if dense and lexical:
         assert fuse.call_args.kwargs["rrf_k"] == 60
-        assert state.evidence_ledger[0].calibrated_score == pytest.approx(2 / 61)
+        assert state.evidence_ledger[0].calibrated_score == pytest.approx(1.35 / 61)
 
 
 def test_optimizer_order_and_floor(monkeypatch):

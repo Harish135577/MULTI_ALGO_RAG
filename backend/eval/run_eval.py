@@ -98,6 +98,8 @@ def format_markdown(report: dict) -> str:
             cells = [name] + [display(values[key]) for key in columns]
             lines.append("| " + " | ".join(cells) + " |")
     lines.extend(["", "Lexical score uses " + report["lexical"] + ".",
+                  "Primary shard limit for M active shards is min(M, max(2, min(8, ceil(log2(max(2, M))) - 1))).",
+                  "RRF weights are 1.0 for dense and 0.35 for lexical.",
                   f"RRF k={report['rrf_k']}, branch depth={report['branch_depth']}, MMR lambda={report['mmr_lambda']}.",
                   "Adaptive uses deduplication. Retrieval timings exclude embedding and indexing.",
                   "N/A indicates an undefined metric. Thresholds are descriptive only."])

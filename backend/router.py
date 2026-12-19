@@ -23,6 +23,13 @@ STOPWORDS = {
 }
 
 
+def compute_adaptive_shard_k(total_shards: int, min_k: int = 2, max_k: int = 8) -> int:
+    if total_shards <= 0:
+        return 0
+    target = math.ceil(math.log2(max(2, total_shards))) - 1
+    return min(total_shards, max(min_k, min(max_k, target)))
+
+
 def compute_file_hash(file_bytes: bytes) -> str:
     return hashlib.sha256(file_bytes).hexdigest()
 

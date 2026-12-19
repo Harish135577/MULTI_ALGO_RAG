@@ -54,7 +54,7 @@ def test_mixed_mount_queries_and_rrf():
     assert dense_params[-1] == lex_params[-1] == 20
     assert [row["chunk_id"] for row in results] == ["both", "dense"]
     assert results[0]["score"] == 0.65
-    assert results[0]["calibrated_score"] == pytest.approx(1 / 62 + 1 / 61)
+    assert results[0]["calibrated_score"] == pytest.approx(1 / 62 + 0.35 / 61)
     assert results[1]["calibrated_score"] == pytest.approx(1 / 61)
     assert trace["fusion_method"] == "rrf"
     assert trace["dense_candidates"] == trace["lexical_candidates"] == 2
@@ -67,7 +67,7 @@ def test_single_branch_and_distinct_rack_chunks(lexical_only):
     conn, cursor = connection([], rows) if lexical_only else connection(rows, [])
     items, trace = retrieval.run_gas2_retrieval(conn, "a", ["r"], top_k=8, query_vec=[0.5])
     assert [item["chunk_id"] for item in items] == ["a", "b"]
-    assert items[1]["calibrated_score"] == pytest.approx(1 / 62)
+    assert items[1]["calibrated_score"] == pytest.approx((0.35 if lexical_only else 1.0) / 62)
     assert trace["lexical_candidates"] == (2 if lexical_only else 0)
     for call in cursor.execute.call_args_list:
         assert call.args[1][-1] == 32
@@ -120,7 +120,7 @@ def test_global_session_reuses_embedding_and_reports_snippet_fallback(monkeypatc
     assert response["gas2_trace"]["search_space_reduction_pct"] == 80
     assert response["gas2_trace"]["fusion_method"] == "rrf"
     assert response["gas2_trace"]["dense_candidates"] == 1
-    assert response["sources"][0]["score"] == pytest.approx(2 / 61)
+    assert response["sources"][0]["score"] == pytest.approx(1.35 / 61)
     assert run.state.evidence_ledger[0].original_score == 0.8
     assert run.state.evidence_ledger[0].chunk_id == "shared"
 
@@ -163,7 +163,7 @@ def test_lexical_candidate_with_undefined_cosine():
     conn, _ = connection([], [chunk("zero", float("nan"))])
     items, _ = retrieval.run_gas2_retrieval(conn, "test", shard_ids=["s"], query_vec=[0.5])
     assert items[0]["score"] == 0.0
-    assert items[0]["calibrated_score"] == pytest.approx(1 / 61)
+    assert items[0]["calibrated_score"] == pytest.approx(0.35 / 61)
 
 
 def test_retrieval_failure_closes_retained_connection(monkeypatch):
