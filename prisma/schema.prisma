@@ -161,3 +161,35 @@ model ShardEdge {
   @@index([sourceShardId, weight(sort: Desc)], map: "idx_edges_source_weight")
   @@map("shard_edges")
 }
+
+model ChatSession {
+  id        String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  title     String        @default("New chat")
+  shardIds  String[]      @default([]) @map("shard_ids")
+  rackIds   String[]      @default([]) @map("rack_ids")
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  messages  ChatMessage[]
+
+  @@index([updatedAt(sort: Desc)], map: "idx_chat_sessions_updated")
+  @@map("chat_sessions")
+}
+
+model ChatMessage {
+  id         String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chatId     String      @map("chat_id") @db.Uuid
+  role       String
+  content    String
+  sources    Json        @default("[]") @db.JsonB
+  paseMeta   Json?       @map("pase_meta") @db.JsonB
+  gas2Trace  Json?       @map("gas2_trace") @db.JsonB
+  chunksUsed Int         @default(0) @map("chunks_used")
+  model      String?
+  provider   String?
+  online     Boolean     @default(false)
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  session    ChatSession @relation(fields: [chatId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([chatId, createdAt], map: "idx_chat_messages_created")
+  @@map("chat_messages")
+}

@@ -15,6 +15,7 @@
 !backend/*.py
 !backend/core/*.py
 !backend/requirements.txt
+!backend/migrations/003_chat_history.sql
 !docker/frontend-env.mjs
 
 .git

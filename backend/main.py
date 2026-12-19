@@ -23,6 +23,7 @@ from pydantic import BaseModel, ValidationError, field_validator
 import llm_engine
 
 from analyzer import QuarantineError
+from chat_store import ChatStore, DEFAULT_TITLE, Exchange
 from core.adapters import SearchSession, build_default_gas2_orchestrator
 from core.compatibility import PipelineSelectionError
 from core.contracts import CompatibilityLevel, ErrorCategory, PipelineConfig, PipelineState
@@ -131,7 +132,25 @@ class ChatQueryRequest(BaseModel):
     top_k: int = 5
 
 
+class ChatChanges(BaseModel):
+    title: str | None = None
+    shard_ids: list[str] | None = None
+    rack_ids: list[str] | None = None
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        title = " ".join(value.split())
+        if not title or len(title) > 120:
+            raise ValueError("Chat titles must contain 1 to 120 characters.")
+        return title
+
+
 class ChatEndpointRequest(ChatQueryRequest):
+    chat_id: str | None = None
+    persist: bool | None = None
     include_pase_meta: bool = False
     pipeline_config: PipelineConfig | None = None
 
@@ -1028,6 +1047,96 @@ def query_workspace_chat(payload: ChatQueryRequest, api_key: str | None = None):
         conn.close()
 
 
+chats = ChatStore(get_db_connection)
+
+
+def history_secrets(api_key: str | None) -> tuple[str, ...]:
+    values = [api_key, *(os.getenv(name) for name in (
+        "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
+    ))]
+    return tuple(sorted({value.strip() for value in values if value and value.strip()}, key=len, reverse=True))
+
+
+def validate_chat_changes(payload: ChatChanges, api_key: str | None) -> None:
+    fields = [payload.title or "", *(payload.shard_ids or []), *(payload.rack_ids or [])]
+    for secret in history_secrets(api_key):
+        if any(secret in field for field in fields):
+            raise HTTPException(400, detail="Credentials cannot be saved in chat settings.")
+
+
+def checked_id(value: str) -> str:
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        raise HTTPException(404, detail="Chat not found.") from None
+
+
+def require_chat(session: dict | None) -> dict:
+    if session is None:
+        raise HTTPException(404, detail="Chat not found.")
+    return session
+
+
+@app.get("/api/chats")
+def list_chats():
+    return chats.recent()
+
+
+@app.post("/api/chats", status_code=201)
+def create_chat(
+    payload: ChatChanges = ChatChanges(),
+    api_key: str | None = Header(default=None, alias="X-LLM-API-Key"),
+):
+    validate_chat_changes(payload, api_key)
+    return chats.create(payload.title or DEFAULT_TITLE, payload.shard_ids or [], payload.rack_ids or [])
+
+
+@app.get("/api/chats/{chat_id}")
+def get_chat(chat_id: str):
+    return require_chat(chats.get(checked_id(chat_id), messages=True))
+
+
+@app.patch("/api/chats/{chat_id}")
+def update_chat(
+    chat_id: str, payload: ChatChanges,
+    api_key: str | None = Header(default=None, alias="X-LLM-API-Key"),
+):
+    validate_chat_changes(payload, api_key)
+    return require_chat(chats.update(checked_id(chat_id), payload.title, payload.shard_ids, payload.rack_ids))
+
+
+@app.delete("/api/chats/{chat_id}")
+def delete_chat(chat_id: str):
+    return require_chat(chats.delete(checked_id(chat_id)))
+
+
+def saved_exchange(payload: ChatEndpointRequest, result: dict, api_key: str | None) -> Exchange:
+    secrets = history_secrets(api_key)
+    private_fields = {"apikey", "xllmapikey", "authorization", "llmbaseurl", "headers", "credentials"}
+
+    def clean(value):
+        if isinstance(value, str):
+            for secret in secrets:
+                value = value.replace(secret, "[redacted]")
+        elif isinstance(value, dict):
+            return {
+                key: clean(item) for key, item in value.items()
+                if key.lower().replace("-", "").replace("_", "") not in private_fields
+                and not any(secret in key for secret in secrets)
+            }
+        elif isinstance(value, (list, tuple)):
+            return [clean(item) for item in value]
+        return value
+
+    return Exchange(
+        query=clean(payload.query.strip()), answer=clean(result["answer"]),
+        shard_ids=clean(payload.shard_ids), rack_ids=clean(payload.rack_ids),
+        model=clean(payload.model), provider=clean(payload.llm_provider), online=payload.online,
+        sources=clean(result["sources"]), pase_meta=clean(result.get("pase_meta")),
+        gas2_trace=clean(result.get("gas2_trace")), chunks_used=result["chunks_used"],
+    )
+
+
 @app.post("/api/chat/query", name="query_workspace_chat")
 async def query_workspace_chat_endpoint(
     payload: ChatEndpointRequest,
@@ -1036,11 +1145,27 @@ async def query_workspace_chat_endpoint(
     if not payload.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
+    chat_id = checked_id(payload.chat_id) if payload.chat_id is not None else None
+    if chat_id:
+        session = require_chat(await asyncio.to_thread(chats.get, chat_id))
+        mounts = {field: session[field] for field in ("shard_ids", "rack_ids")
+                  if field not in payload.model_fields_set}
+        payload = payload.model_copy(update=mounts)
+
+    result = await run_chat(payload, api_key)
+    if payload.persist is True or (chat_id and payload.persist is not False):
+        turn = saved_exchange(payload, result, api_key)
+        saved = require_chat(await asyncio.to_thread(chats.append, chat_id, turn))
+        return {**result, "chat_id": saved["id"], "chat_title": saved["title"]}
+    return result
+
+
+async def run_chat(payload: ChatEndpointRequest, api_key: str | None) -> dict:
     online_trace = payload.online and payload.include_pase_meta
     if payload.pipeline_config is None and not online_trace and not _use_pase_orchestrator():
         return await asyncio.to_thread(query_workspace_chat, payload, api_key)
 
-    state = PipelineState.from_chat_request(payload.model_dump(exclude={"include_pase_meta"}))
+    state = PipelineState.from_chat_request(payload.model_dump(exclude={"include_pase_meta", "chat_id", "persist"}))
     with closing(SearchSession(get_db_connection)) as session:
         factory = get_db_connection if state.mounted_shard_ids or state.mounted_rack_ids else session
         if payload.online or payload.llm_provider == "ollama":

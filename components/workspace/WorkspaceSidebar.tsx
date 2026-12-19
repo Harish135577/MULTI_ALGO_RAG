@@ -2,8 +2,10 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Database, Globe, Layers3, PanelLeftClose, PanelLeftOpen, SquarePen, Workflow, X } from "lucide-react";
 import { Button } from "@/components/ui";
+import { RecentChats, type HistoryProps } from "./RecentChats";
 
 interface SidebarProps {
+  history: HistoryProps;
   mobileOpen: boolean;
   closeMobile: () => void;
   newChat: () => void;
@@ -15,7 +17,7 @@ interface SidebarProps {
 }
 
 export function WorkspaceSidebar({
-  mobileOpen, closeMobile, newChat, rackCount, libraryOpen, pipelineOpen, openLibrary, openPipeline,
+  history, mobileOpen, closeMobile, newChat, rackCount, libraryOpen, pipelineOpen, openLibrary, openPipeline,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(false);
   const drawer = useRef<HTMLDialogElement>(null);
@@ -72,6 +74,7 @@ export function WorkspaceSidebar({
           <Workflow size={17} />{!compact && "Pipeline configuration"}
         </button>
       </nav>
+      {!compact && <RecentChats {...history} onSelect={id => choose(() => history.onSelect(id))} />}
     </div>
   );
 

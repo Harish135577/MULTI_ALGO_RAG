@@ -1,19 +1,62 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "@/lib/api";
 import type { PipelineConfig } from "@/components/pipeline/stages";
+import { useToast } from "@/components/ui";
+import { historyApi, restoreTurns, syncChatUrl } from "./chatHistory";
 import { jsonHeaders } from "./llm";
-import type { ChatRequest, ChatResponse, ModelSelection, SubmittedRequest, Turn } from "./types";
+import type { ChatMounts, ChatRequest, ChatResponse, ModelSelection, SubmittedRequest, Turn } from "./types";
 
 export function useChat(
   pipelineConfig: PipelineConfig,
   access: (request: ModelSelection) => { key: string; notice: string },
+  initialId: string | null,
+  restore: (mounts: ChatMounts) => void,
 ) {
+  const toast = useToast();
+  const [chatId, setChatId] = useState(initialId);
+  const [pending, setPending] = useState(initialId);
+  const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [sending, setSending] = useState(false);
   const active = useRef<AbortController | null>(null);
+  const mountUpdate = useRef<AbortController | null>(null);
 
-  useEffect(() => () => active.current?.abort(), []);
+  useEffect(() => () => {
+    active.current?.abort();
+    mountUpdate.current?.abort();
+  }, []);
+
+  function saveMounts(mounts: ChatMounts) {
+    if (!chatId || pending) return;
+    mountUpdate.current?.abort();
+    const controller = new AbortController();
+    mountUpdate.current = controller;
+    historyApi.update(chatId, mounts, controller.signal).then(() => {
+      if (!controller.signal.aborted) setRevision(value => value + 1);
+    }).catch(() => {
+      if (!controller.signal.aborted) toast("Could not save the source selection.", "error");
+    });
+  }
+
+  useEffect(() => {
+    if (!pending) return;
+    const controller = new AbortController();
+    historyApi.read(pending, controller.signal).then(chat => {
+      if (controller.signal.aborted) return;
+      setTurns(restoreTurns(chat, pipelineConfig));
+      restore(chat);
+      setPending(null);
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      toast(error instanceof Error ? error.message : "Could not open chat.", "error");
+      restore({ shard_ids: [], rack_ids: [] });
+      setChatId(null);
+      setPending(null);
+      syncChatUrl(null);
+    });
+    return () => controller.abort();
+  }, [pending, pipelineConfig, restore, toast]);
 
   function stop() {
     active.current?.abort();
@@ -21,8 +64,12 @@ export function useChat(
     setSending(false);
   }
 
-  function reset() {
+  function select(id: string | null) {
     stop();
+    setChatId(id);
+    setPending(id);
+    syncChatUrl(id);
+    if (!id) restore({ shard_ids: [], rack_ids: [] });
     setTurns([]);
     setNotice("");
   }
@@ -43,7 +90,7 @@ export function useChat(
   }
 
   function submit(request: SubmittedRequest, retryIndex?: number): boolean {
-    if (active.current || !request.query.trim()) return false;
+    if (pending || active.current || !request.query.trim()) return false;
     const { key, notice } = access(request);
     setNotice(notice);
     if (notice) return false;
@@ -70,7 +117,7 @@ export function useChat(
         method: "POST",
         headers: jsonHeaders(request.online ? key : ""),
         redirect: "error",
-        body: JSON.stringify(request),
+        body: JSON.stringify({ ...request, chat_id: chatId, persist: true }),
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -89,6 +136,12 @@ export function useChat(
         finish({ error: "The server returned an empty answer." });
         return;
       }
+      if (controller.signal.aborted) return;
+      if (data.chat_id) {
+        setChatId(data.chat_id);
+        syncChatUrl(data.chat_id, true);
+        setRevision(value => value + 1);
+      }
       finish({ response: data });
     } catch {
       finish({ error: "Could not get a response. Check your connection and try again." });
@@ -100,5 +153,8 @@ export function useChat(
     }
   }
 
-  return { turns, sending, send, retry, reset, cancel, notice, dismissNotice: () => setNotice("") };
+  return {
+    turns, sending, send, retry, select, cancel, notice, dismissNotice: () => setNotice(""),
+    chatId, revision, saveMounts, loading: Boolean(pending),
+  };
 }

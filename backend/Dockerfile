@@ -22,6 +22,7 @@ WORKDIR /app/backend
 COPY --from=deps /opt/venv /opt/venv
 COPY backend/*.py ./
 COPY backend/core/ ./core/
+COPY backend/migrations/003_chat_history.sql ./migrations/
 USER api
 RUN python -c "import main, ucel, sentence_transformers, rapidocr_onnxruntime"
 EXPOSE 8000
