@@ -2,8 +2,9 @@ from math import isfinite
 from typing import Dict, List, Literal, Optional, Tuple
 
 import llm_engine
+import router
 from core.contracts import AuthorizationBoundaryError, Evidence, ScoreType
-from core.merge import fuse_evidence_lists
+from core.merge import RRF_DENSE_WEIGHT, RRF_LEXICAL_WEIGHT, fuse_evidence_lists
 from cskg import get_one_hop_neighbors
 from llm_engine import generate_offline_answer
 from sfe import compute_query_fingerprint
@@ -16,8 +17,10 @@ def _vec_to_pg(vec: List[float]) -> str:
 def stage1_route_shards(
     cur,
     query_vec_str: str,
-    top_shards: int = 2,
+    top_shards: int | None = None,
     min_similarity: float = 0.20,
+    *,
+    top_k: int | None = None,
 ) -> Tuple[List[Dict], int]:
     """Return the best matching shards and the total active shard count."""
     cur.execute(
@@ -28,6 +31,12 @@ def stage1_route_shards(
         '''
     )
     total_active_shards = int(cur.fetchone()["total"])
+    if top_k is not None:
+        if top_shards is not None:
+            raise ValueError("Specify only one shard limit")
+        top_shards = top_k
+    if top_shards is None:
+        top_shards = router.compute_adaptive_shard_k(total_active_shards)
     if total_active_shards == 0:
         return [], 0
 
@@ -53,7 +62,7 @@ def stage1_route_shards(
     for row in rows:
         sim = round(float(row["similarity"]), 4)
         # Keep the nearest shard even when none meet the threshold.
-        if sim >= min_similarity or not selected:
+        if top_k is not None or sim >= min_similarity or not selected:
             selected.append({
                 "shard_id": row["id"],
                 "title": row["title"],
@@ -135,7 +144,7 @@ def run_gas2_retrieval(
             trace["shards_searched"] = len(planned_shard_ids)
             filters = (list(planned_shard_ids),) if planned_shard_ids else ()
         else:
-            primary_shards, total_shards = stage1_route_shards(cur, q_vec_str, top_shards=2)
+            primary_shards, total_shards = stage1_route_shards(cur, q_vec_str)
             primary_ids = [s["shard_id"] for s in primary_shards]
 
             neighbors = get_one_hop_neighbors(cur, primary_ids, max_neighbors=2)
@@ -154,6 +163,7 @@ def run_gas2_retrieval(
             filters = (target_shard_ids,) if target_shard_ids else ()
 
         batches: list[list[dict]] = []
+        weights: list[float] = []
         dense_count = lexical_count = 0
         if filters or global_search:
             candidate_k = max(top_k * 4, 20)
@@ -187,6 +197,7 @@ def run_gas2_retrieval(
                     )
                     rows = cur.fetchall()
                     dense_count += len(rows)
+                    weights.append(RRF_DENSE_WEIGHT)
                     batches.append(rows)
                 if use_lexical:
                     cur.execute(
@@ -201,6 +212,7 @@ def run_gas2_retrieval(
                     )
                     rows = cur.fetchall()
                     lexical_count += len(rows)
+                    weights.append(RRF_LEXICAL_WEIGHT if dense_enabled else 1.0)
                     batches.append(rows)
 
     groups = []
@@ -228,7 +240,7 @@ def run_gas2_retrieval(
         # Older projections have no stable identity for cross-branch matches.
         ranked = (groups[0] or groups[1])[:top_k]
     else:
-        ranked = fuse_evidence_lists(groups, rrf_k=60, top_k=top_k)
+        ranked = fuse_evidence_lists(groups, rrf_k=60, top_k=top_k, weights=weights)
         trace.update(fusion_method="rrf", dense_candidates=dense_count, lexical_candidates=lexical_count)
 
     results = []

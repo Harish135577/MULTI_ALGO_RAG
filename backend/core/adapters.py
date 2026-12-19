@@ -79,13 +79,15 @@ def _connection(factory, *, retain=False):
     return closing(factory())
 
 
-def _route(conn_factory: ConnectionFactory | SearchSession, query: str, expand: bool) -> tuple[Gas2Trace, tuple[float, ...]]:
+def _route(
+    conn_factory: ConnectionFactory | SearchSession, query: str, expand: bool, *, top_k: int | None = None,
+) -> tuple[Gas2Trace, tuple[float, ...]]:
     import retrieval
 
     query_vec = tuple(retrieval.compute_query_fingerprint(query))
     vector = retrieval._vec_to_pg(query_vec)
     with _connection(conn_factory, retain=True) as conn, conn.cursor() as cursor:
-        primary, total = retrieval.stage1_route_shards(cursor, vector, top_shards=2)
+        primary, total = retrieval.stage1_route_shards(cursor, vector, top_k=top_k)
         ids = [item["shard_id"] for item in primary]
         neighbors = []
         if expand and ids:

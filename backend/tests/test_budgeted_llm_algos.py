@@ -101,7 +101,7 @@ def test_combined_transforms_single_pass_and_call_limit(search, isolated):
     assert retrieval.fuse_evidence_lists.call_count == 1
     assert retrieval.fuse_evidence_lists.call_args.kwargs["rrf_k"] == 60
     assert len(retrieval.fuse_evidence_lists.call_args.args[0]) == 7
-    assert state.evidence_ledger[0].calibrated_score == pytest.approx(7 / 61)
+    assert state.evidence_ledger[0].calibrated_score == pytest.approx((4 + 3 * 0.35) / 61)
     assert state.evidence_ledger[0].transformation_history == ("rrf",)
     for call in search[1].execute.call_args_list:
         assert ["notes"] in call.args[1]

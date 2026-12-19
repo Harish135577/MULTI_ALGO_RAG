@@ -125,8 +125,8 @@ def test_rrf_combines_independent_chunk_ranks():
     dense = {0: 0.99, 1: 0.7, 2: 0.1}
     scores = fuse_chunks(corpus, dense, {0: 0.0, 1: 0.8, 2: 0.6}, depth=2)
     assert list(scores) == [1, 0, 2]
-    assert scores[1] == pytest.approx(1 / 62 + 1 / 61)
-    assert scores[2] == pytest.approx(1 / 62)
+    assert scores[1] == pytest.approx(1 / 62 + 0.35 / 61)
+    assert scores[2] == pytest.approx(0.35 / 62)
     assert fuse_chunks(corpus, dense, {0: 0, 1: 0}, 1) == {0: 1 / 61}
 
 

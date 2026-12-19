@@ -1,11 +1,16 @@
 """Rank fusion and evidence selection for the retrieval pipeline."""
 
+import math
 import re
 from collections.abc import Sequence
 
 import numpy as np
 
 from core.contracts import Evidence
+
+
+RRF_DENSE_WEIGHT = 1.0
+RRF_LEXICAL_WEIGHT = 0.35
 
 
 def _identity(item: Evidence) -> tuple[str, str] | str:
@@ -23,6 +28,7 @@ def fuse_evidence_lists(
     *,
     rrf_k: int = 60,
     top_k: int | None = None,
+    weights: Sequence[float] | None = None,
 ) -> tuple[Evidence, ...]:
     """Fuse ranked lists with one vote per source list and first-seen tie breaking."""
     if rrf_k < 0:
@@ -30,9 +36,16 @@ def fuse_evidence_lists(
     if top_k is not None and top_k < 0:
         raise ValueError("top_k must be nonnegative")
 
+    if weights is None:
+        weights = (1.0,) * len(evidence_groups)
+    if len(weights) != len(evidence_groups):
+        raise ValueError("Expected one weight per evidence group")
+    if any(not math.isfinite(w) or w < 0 for w in weights):
+        raise ValueError("Weights must be finite and nonnegative")
+
     representatives = {}
     scores = {}
-    for group in evidence_groups:
+    for group, weight in zip(evidence_groups, weights, strict=True):
         seen = set()
         for rank, item in enumerate(group, start=1):
             key = _identity(item)
@@ -40,7 +53,7 @@ def fuse_evidence_lists(
                 continue
             seen.add(key)
             representatives.setdefault(key, item)
-            scores[key] = scores.get(key, 0.0) + 1 / (rrf_k + rank)
+            scores[key] = scores.get(key, 0.0) + weight / (rrf_k + rank)
 
     ranked = sorted(scores, key=scores.__getitem__, reverse=True)
     results = []
