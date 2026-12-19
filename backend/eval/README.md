@@ -19,7 +19,7 @@ digest of the normalized records, including their order and relevance judgments.
 ```
 
 Alternatively, pass a BEIR directory containing `corpus.jsonl`, `queries.jsonl`,
-and `qrels/test.tsv`. Positive scores count as binary relevance. Queries without
+and `qrels/test.tsv` (falling back to `qrels/dev.tsv`). Positive scores count as binary relevance. Queries without
 positive judgments are excluded from that split. ARI is null if any document
 lacks a domain. A bridge document has one primary label for ARI.
 
@@ -48,8 +48,13 @@ backend/venv/bin/python -m backend.eval.run_eval --embedder deterministic \
 RRF uses the production fusion function with k=60 on dense and positive lexical
 matches. Each branch takes up to max(80, largest requested K) chunks. MMR uses
 70% relevance relative to the best fused score and subtracts 30% maximum cosine
-similarity to already selected documents. The naive and adaptive preset rows
-reuse the exhaustive dense and routed CSKG + RRF + MMR measurements respectively.
+similarity to already selected documents. The naive preset reuses exhaustive dense.
+The Adaptive preset (`adaptive_cskg_rrf`) applies production text deduplication
+after CSKG + RRF and before document collapse. The separate
+`gas2_cskg_rrf_mmr` row measures the MMR ablation. For compatibility, JSON
+from older CLI invocations retains the Eval-2 `adaptive_cskg_rrf_mmr` alias.
+Use `--export-md`, `--beir-dir` or either new sweep to include the current
+Adaptive row in JSON. All human-readable tables use the current preset.
 
 Every cutoff uses a prefix of the same ranking. Precision divides by K even
 when fewer documents are returned. Sweep MRR counts a first hit beyond K as
@@ -60,3 +65,55 @@ unanswerable queries. Ranking metrics and shard recall use answerable queries
 only. Cost measurements include both groups. The abstention detector flags
 an empty ranking or a top result with dense cosine below 0.20. This heuristic
 is evaluated separately and does not filter the rankings.
+
+## External BEIR comparison
+
+Run this optional command once to cache [BEIR releases](https://github.com/beir-cellar/beir)
+under `backend/eval/.cache/beir/`. Only the fetch command downloads archives.
+
+```sh
+backend/venv/bin/python -m backend.eval.fetch_beir scifact nfcorpus fiqa
+```
+
+Generate all four reports from the same run with a locally cached CPU
+`all-MiniLM-L6-v2` model. Paths are relative to the repository root.
+
+```sh
+backend/venv/bin/python -m backend.eval.run_eval --embedder real --beir-dir backend/eval/.cache/beir/scifact --beir-dir backend/eval/.cache/beir/nfcorpus --beir-dir backend/eval/.cache/beir/fiqa --max-docs-per-domain 400 --max-queries-per-domain 50 --seed 42 --abstention-sweep --scale-sweep 100,250,500,1000 --top-k-sweep 3,5,10,20 --output paper.json --export-md paper.md --export-csv paper.csv --export-latex paper.tex
+```
+
+One `--beir-dir` samples a single collection. Repeat for two to four distinct
+directory names. Defaults are 300 documents and 50 queries per collection.
+Use `--dataset PATH` for an uncapped single directory or mixed JSONL.
+Positive judgments are kept together. A query that would exceed the document
+cap is skipped. Remaining slots are filled by seeded reservoir sampling.
+The directory name provides the domain label for ARI, which is informative
+only across domains.
+
+Mixed runs namespace IDs and add one synthetic two-part question per domain
+pair using the union of both gold sets. Within each domain the sampler
+reserves an answerable query and targets `--unanswerable-ratio 0.15` of
+the query limit for holdouts (zero disables them). All known positive documents
+for held-out questions are excluded, including from distractors. Overlapping
+judgments and small samples can change the realized ratio. Empty gold sets
+mean unanswerable within the available judgments. Other texts may still
+contain answers. Report these as sampled, augmented experiments separately
+from official full-collection BEIR results.
+
+## Reading the tables
+
+- `--abstention-sweep` reuses top-ranked chunk cosines from each primary
+  method at 0.15 through 0.50 in steps of 0.05. A score strictly below the
+  threshold predicts unanswerability. FPR divides false abstentions by
+  answerable queries. Undefined metrics appear as N/A, JSON null or empty
+  CSV fields. No threshold is selected. Choose one on independent development
+  judgments before inspecting test results.
+- `--scale-sweep` uses nested document samples and a fixed query cohort whose
+  complete gold sets fit the smallest point. It sorts sizes, caps them at
+  the available corpus and merges duplicates. Build time measures one shared
+  in-memory AMFS index per size, including partitioning, graph construction
+  and postings, with embeddings reused. Mean and P95 are per-query retrieval
+  times in milliseconds. Recall@10 uses the same answerable cohort throughout.
+- CSV distinguishes comparison, abstention and scale rows in the `table`
+  column. Markdown and LaTeX round to three decimals. Use JSON or CSV for
+  full precision and the dataset digest for reproducibility.

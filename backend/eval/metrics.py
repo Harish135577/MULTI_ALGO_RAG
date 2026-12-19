@@ -1,6 +1,7 @@
 """Binary relevance metrics on ranked documents, not individual passages."""
 
 from collections import Counter
+from collections.abc import Sequence
 from math import comb, log2
 
 import numpy as np
@@ -92,7 +93,9 @@ def top_k_metrics(rankings, cutoffs):
     return sweep
 
 
-def abstention_metrics(answerable_scores, unanswerable_scores, threshold):
+def abstention_metrics(
+    answerable_scores: Sequence[float], unanswerable_scores: Sequence[float], threshold: float,
+) -> dict[str, float | None]:
     """Treat a low score as a positive prediction of unanswerability."""
     tp = sum(score < threshold for score in unanswerable_scores)
     fp = sum(score < threshold for score in answerable_scores)
@@ -101,5 +104,18 @@ def abstention_metrics(answerable_scores, unanswerable_scores, threshold):
         "false_abstentions": fp,
         "abstention_precision": tp / (tp + fp) if tp + fp else None,
         "abstention_recall": tp / len(unanswerable_scores) if unanswerable_scores else None,
+        "abstention_f1": 2 * tp / (len(unanswerable_scores) + tp + fp) if unanswerable_scores else None,
         "false_abstention_rate": fp / len(answerable_scores) if answerable_scores else None,
     }
+
+
+def abstention_sweep(
+    answerable_scores: Sequence[float], unanswerable_scores: Sequence[float],
+    thresholds: Sequence[float] = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50),
+) -> list[dict[str, float | None]]:
+    """Report operating points without selecting a threshold on evaluation data."""
+    rows = []
+    for threshold in thresholds:
+        rates = abstention_metrics(answerable_scores, unanswerable_scores, threshold)
+        rows.append(dict(rates, threshold=threshold, answerable_fpr=rates["false_abstention_rate"]))
+    return rows

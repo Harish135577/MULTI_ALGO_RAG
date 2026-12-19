@@ -1,10 +1,11 @@
-"""Small authored case files. Labels and judgments are never embedded."""
+"""Authored, mixed JSONL and BEIR datasets. Labels and judgments are never embedded."""
 
 import csv
 import json
-from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from random import Random
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,7 @@ class Query:
     primary_domain: str = ""
 
     @property
-    def answerable(self):
+    def answerable(self) -> bool:
         return bool(self.relevant_doc_ids)
 
 
@@ -217,29 +218,22 @@ def load_builtin_corpus():
     return documents, queries
 
 
-def _records(path):
+Dataset = tuple[list[Document], list[Query]]
+
+
+def _records(path: Path) -> Iterator[dict]:
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             if line.strip():
                 yield json.loads(line)
 
 
-def load_jsonl_dataset(path):
-    """Read mixed document/query rows or a BEIR directory with qrels/test.tsv."""
+def load_jsonl_dataset(path: str | Path) -> Dataset:
+    """Read mixed document/query rows or a BEIR directory."""
     path = Path(path)
-    judgments = defaultdict(list)
     if path.is_dir():
-        with (path / "qrels/test.tsv").open(encoding="utf-8") as stream:
-            for row in csv.DictReader(stream, delimiter="\t"):
-                if float(row["score"]) > 0:
-                    judgments[row["query-id"]].append(row["corpus-id"])
-        records = list(_records(path / "corpus.jsonl"))
-        for row in _records(path / "queries.jsonl"):
-            key = str(row["_id"])
-            if judgments[key]:
-                records.append(dict(row, relevant_doc_ids=judgments[key]))
-    else:
-        records = _records(path)
+        return load_beir_dataset(path)
+    records = _records(path)
 
     documents, queries = [], []
     for row in records:
@@ -267,4 +261,168 @@ def load_jsonl_dataset(path):
     for query in queries:
         if not known.issuperset(query.relevant_doc_ids):
             raise ValueError(f"Unknown relevant document for {query.id}")
+    return documents, queries
+
+
+def qrels_path(directory: Path) -> Path:
+    for split in ("test", "dev"):
+        path = directory / "qrels" / f"{split}.tsv"
+        if path.is_file():
+            return path
+    raise ValueError(f"Missing qrels/test.tsv or qrels/dev.tsv in {directory}")
+
+
+def _beir_row(row: dict) -> tuple[str, str]:
+    key = str(row.get("_id", "")).strip()
+    text = (row.get("text") or row.get("title") or "").replace("\x00", "").strip()
+    if not key or row.get("_id") is None or not text:
+        raise ValueError("BEIR records require an _id and nonempty text or title")
+    return key, text
+
+
+def _beir_queries(directory: Path, domain: str) -> list[Query]:
+    judgments: dict[str, dict[str, None]] = {}
+    with qrels_path(directory).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, delimiter="\t")
+        if not {"query-id", "corpus-id", "score"}.issubset(reader.fieldnames or []):
+            raise ValueError("Expected BEIR query-id, corpus-id and score columns")
+        for row in reader:
+            if float(row["score"]) > 0:
+                judgments.setdefault(row["query-id"], {})[row["corpus-id"]] = None
+    queries = []
+    seen = set()
+    for row in _records(directory / "queries.jsonl"):
+        key, text = _beir_row(row)
+        if key in seen:
+            raise ValueError(f"Duplicate query id {key}")
+        seen.add(key)
+        if key in judgments:
+            queries.append(Query(key, text, tuple(judgments[key]), domain))
+    if not queries or judgments.keys() - seen:
+        raise ValueError(f"Missing positively judged queries in {directory}")
+    return queries
+
+
+def _sample_beir(
+    directory: Path, domain: str, candidates: list[Query], excluded: set[str],
+    max_docs: int | None, max_queries: int | None, rng: Random,
+) -> Dataset:
+    if any(limit is not None and limit < 1 for limit in (max_docs, max_queries)):
+        raise ValueError("Document and query limits must be positive")
+    required: set[str] = set()
+    queries = []
+    for query in candidates:
+        gold = set(query.relevant_doc_ids)
+        if gold & excluded or (max_docs is not None and len(required | gold) > max_docs):
+            continue
+        required.update(gold)
+        queries.append(query)
+        if len(queries) == max_queries:
+            break
+    if not queries:
+        raise ValueError(f"No complete judgments fit in {directory}. Increase max_docs.")
+
+    # Reservoir sampling bounds passage storage even for a large source collection.
+    capacity = None if max_docs is None else max_docs - len(required)
+    seen = set()
+    documents = []
+    extras: list[Document] = []
+    eligible = 0
+    for row in _records(directory / "corpus.jsonl"):
+        key, text = _beir_row(row)
+        if key in seen:
+            raise ValueError(f"Duplicate corpus id {key}")
+        seen.add(key)
+        if key in excluded:
+            continue
+        doc = Document(key, row.get("title") or "untitled", text, domain)
+        if capacity is None or key in required:
+            documents.append(doc)
+        else:
+            eligible += 1
+            if len(extras) < capacity:
+                extras.append(doc)
+            elif capacity:
+                index = rng.randrange(eligible)
+                if index < capacity:
+                    extras[index] = doc
+    if not (required | excluded) <= seen:
+        raise ValueError(f"Unknown relevant document in {directory}")
+    documents.extend(extras)
+    if max_docs is not None:
+        rng.shuffle(documents)
+    return documents, queries
+
+
+def load_beir_dataset(
+    beir_dir: str | Path, max_docs: int | None = None, max_queries: int | None = None,
+    domain_label: str | None = None, seed: int = 42,
+) -> Dataset:
+    directory = Path(beir_dir)
+    domain = domain_label or directory.resolve().name
+    candidates = _beir_queries(directory, domain)
+    rng = Random(seed)
+    if max_docs is not None or max_queries is not None:
+        rng.shuffle(candidates)
+    return _sample_beir(directory, domain, candidates, set(), max_docs, max_queries, rng)
+
+
+def load_multi_beir_datasets(
+    beir_dirs: Sequence[str | Path], max_docs_per_domain: int = 300,
+    max_queries_per_domain: int = 50, unanswerable_ratio: float = 0.15, seed: int = 42,
+) -> Dataset:
+    """Mix independently judged collections and add explicitly identified two-part questions."""
+    directories = [Path(path).resolve() for path in beir_dirs]
+    if any(":" in path.name for path in directories):
+        raise ValueError("Domain names cannot contain the ID separator (:)")
+    if not 2 <= len(directories) <= 4 or len({path.name for path in directories}) != len(directories):
+        raise ValueError("Choose two to four BEIR directories with distinct names")
+    if not 0 <= unanswerable_ratio < 1 or min(max_docs_per_domain, max_queries_per_domain) < 1:
+        raise ValueError("Expected positive limits and an unanswerable ratio in [0, 1)")
+    rng = Random(seed)
+    documents: list[Document] = []
+    queries: list[Query] = []
+    domains: list[list[Query]] = []
+    for directory in directories:
+        domain = directory.name
+        candidates = _beir_queries(directory, domain)
+        rng.shuffle(candidates)
+        anchor = next((q for q in candidates if len(q.relevant_doc_ids) <= max_docs_per_domain), None)
+        if anchor is None:
+            raise ValueError(f"No complete judgments fit in {domain}. Increase max_docs_per_domain.")
+        limit = min(max_queries_per_domain, len(candidates))
+        target = min(limit - 1, max(1, round(limit * unanswerable_ratio))) if unanswerable_ratio else 0
+        held_out = []
+        excluded: set[str] = set()
+        for candidate in candidates:
+            if len(held_out) == target:
+                break
+            if set(anchor.relevant_doc_ids).isdisjoint(candidate.relevant_doc_ids):
+                excluded.update(candidate.relevant_doc_ids)
+                held_out.append(candidate)
+
+        docs, positives = _sample_beir(
+            directory, domain, candidates, excluded, max_docs_per_domain, limit - len(held_out), rng,
+        )
+        prefix = f"{domain}:"
+        for doc in docs:
+            documents.append(replace(doc, id=prefix + doc.id))
+        labeled = []
+        for query in positives:
+            ids = tuple(prefix + key for key in query.relevant_doc_ids)
+            labeled.append(replace(query, id=prefix + query.id, relevant_doc_ids=ids))
+        domains.append(labeled)
+        queries.extend(labeled)
+        for query in held_out:
+            queries.append(replace(query, id=prefix + query.id, relevant_doc_ids=()))
+
+    for i, left in enumerate(domains):
+        for j in range(i + 1, len(domains)):
+            first, second = rng.choice(left), rng.choice(domains[j])
+            queries.append(Query(
+                f"cross-{i}-{j}", f"1. {first.text}\n2. {second.text}",
+                first.relevant_doc_ids + second.relevant_doc_ids, first.primary_domain,
+            ))
+    rng.shuffle(documents)
+    rng.shuffle(queries)
     return documents, queries
