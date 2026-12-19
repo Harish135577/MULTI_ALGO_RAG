@@ -24,6 +24,7 @@ export interface ShardDocument {
 }
 
 export interface AutoRouteResult {
+  warning?: string;
   filename: string;
   action: string;
   shard_id?: string;

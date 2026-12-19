@@ -70,7 +70,8 @@ def rebuild_shard_entities(cur, shard_id: str) -> None:
                       FROM document_chunks part WHERE part."documentId" = c."documentId"
                   ) END AS legacy_text
            FROM document_chunks c
-           WHERE c."shardId" = %s AND c."chunkIndex" = 0''',
+           JOIN documents d ON d.id = c."documentId"
+           WHERE c."shardId" = %s AND c."chunkIndex" = 0 AND d."routingStatus" IS DISTINCT FROM 'NEEDS_REVIEW' ''',
         (shard_id,),
     )
     frequencies = Counter()

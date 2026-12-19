@@ -27,7 +27,7 @@ from core.adapters import SearchSession, build_default_gas2_orchestrator
 from core.compatibility import PipelineSelectionError
 from core.contracts import CompatibilityLevel, ErrorCategory, PipelineConfig, PipelineState
 from core.orchestrator import RunStatus
-from crawler import crawl_rack
+from crawler import CrawlError, crawl_rack
 from cskg import (
     rebuild_shard_entities,
     register_shard_entities,
@@ -40,6 +40,7 @@ from retrieval import run_gas2_retrieval, synthesize_grounded_answer
 from router import (
     HIGH_CONFIDENCE,
     MERGE_THRESHOLD,
+    TAU_0,
     compute_file_hash,
     parse_pg_vector,
     canonical_document_vector,
@@ -384,6 +385,7 @@ def ingest_manual(shard_id: str, filename: str, file_bytes: bytes):
             "filename": filename,
             "dia_level": profile.level,
             "chunks_stored": len(chunks),
+            "warning": getattr(profile, "warning", None),
             "entities_detected": manual_entities[:8],
             "cskg_links_updated": len(cskg_edges),
         }
@@ -463,7 +465,10 @@ def ingest_auto(filename: str, file_bytes: bytes, auto_create_shards: bool):
 
             chunks = chunk_text(raw_text)
             if not chunks:
-                return {"filename": filename, "action": "FAILED", "error": "No readable text.", "confidence": 0.0, "chunks_stored": 0}
+                return {
+                    "filename": filename, "action": "FAILED", "error": "No readable text.",
+                    "warning": getattr(profile, "warning", None), "confidence": 0.0, "chunks_stored": 0,
+                }
 
             chunk_embeddings = generate_embeddings(chunks)
             t_route = time.perf_counter()
@@ -494,7 +499,11 @@ def ingest_auto(filename: str, file_bytes: bytes, auto_create_shards: bool):
                     (fp_pg, fp_pg)
                 )
                 candidates = cur.fetchall()
-                best_match = select_best_candidate_shard(candidates)
+                best_match = select_best_candidate_shard(candidates, minimum=HIGH_CONFIDENCE)
+                review = False
+                if not best_match and not auto_create_shards and candidates and candidates[0]["similarity"] >= TAU_0:
+                    best_match = candidates[0]
+                    review = True
                 if not best_match:
                     break
                 target_shard_id = best_match["id"]
@@ -516,7 +525,7 @@ def ingest_auto(filename: str, file_bytes: bytes, auto_create_shards: bool):
             if best_match:
                 target_shard_title = best_match["title"]
                 confidence = round(float(best_match["similarity"]), 4)
-                routing_status = "AUTO_ROUTED" if confidence >= HIGH_CONFIDENCE else "NEEDS_REVIEW"
+                routing_status = "NEEDS_REVIEW" if review else "AUTO_ROUTED"
 
             elif auto_create_shards:
                 new_title, new_category = infer_topic_label(filename, raw_text)
@@ -552,10 +561,10 @@ def ingest_auto(filename: str, file_bytes: bytes, auto_create_shards: bool):
             )
 
             store_chunks(cur, doc_id, target_shard_id, chunks, chunk_embeddings, fp_result["entities"], now)
-            record_addition(cur, target_shard_id, fingerprint_vec, now)
+            record_addition(cur, target_shard_id, fingerprint_vec, now, review=review)
             log_telemetry(cur, "INGEST", filename, profile.level, profile.recommended_path, ocr_pages, 0.0, ext_ms, route_ms, len(chunks))
 
-            split_info = maybe_split_shard(cur, target_shard_id, now)
+            split_info = None if review else maybe_split_shard(cur, target_shard_id, now)
             other_shard_id = None
             if split_info:
                 child_id = split_info["new_shard_id"]
@@ -568,9 +577,9 @@ def ingest_auto(filename: str, file_bytes: bytes, auto_create_shards: bool):
                     other_shard_id = child_id
                 rebuild_shard_entities(cur, target_shard_id)
                 rebuild_shard_entities(cur, other_shard_id)
-            else:
+            elif not review:
                 register_shard_entities(cur, target_shard_id, fp_result["entities"])
-            cskg_edges = update_cskg_edges_for_shard(cur, target_shard_id)
+            cskg_edges = [] if review else update_cskg_edges_for_shard(cur, target_shard_id)
             if other_shard_id:
                 update_cskg_edges_for_shard(cur, other_shard_id)
             conn.commit()
@@ -583,6 +592,7 @@ def ingest_auto(filename: str, file_bytes: bytes, auto_create_shards: bool):
                 "shard_title": target_shard_title,
                 "confidence": confidence,
                 "chunks_stored": len(chunks),
+                "warning": getattr(profile, "warning", None),
                 "entities_detected": fp_result["entities"][:8],
                 "shard_evolved": split_info,
                 "cskg_links_updated": len(cskg_edges),
@@ -852,10 +862,11 @@ def delete_rack(rack_id: str):
 async def trigger_rack_crawl(rack_id: str, max_pages: int = 20):
     conn = get_db_connection()
     try:
-        result = await crawl_rack(conn, rack_id, max_pages_safety=max_pages)
-        return result
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        return await crawl_rack(conn, rack_id, max_pages_safety=max_pages)
+    except CrawlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid rack or crawl settings.") from exc
     finally:
         conn.close()
 

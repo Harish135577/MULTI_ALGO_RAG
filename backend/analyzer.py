@@ -28,6 +28,8 @@ class DocumentProfile:
     encrypted: bool = False
     corrupted: bool = False
     quarantine_reason: Optional[str] = None
+    warning: str | None = None
+    page_texts: list[str] = field(default_factory=list)
     page_strategies: List[str] = field(default_factory=list)
 
 
@@ -61,17 +63,18 @@ def _analyze_pdf(file_bytes: bytes, filename: str) -> DocumentProfile:
                 pages=0, corrupted=True, quarantine_reason="PDF contains 0 pages.",
             )
 
-        page_strategies: List[str] = []
+        page_texts: list[str] = []
+        page_strategies: list[str] = []
         any_text = any_tables = any_images = False
 
         for page in doc:
             text = (page.get_text("text") or "").strip()
             images = page.get_images(full=False)
-            drawings = page.get_drawings()
+            page_texts.append(text)
 
-            has_page_text = len(text) >= 25
+            has_page_text = len(text) >= 15
             has_page_images = len(images) > 0
-            has_page_grid = len(drawings) >= 8
+            has_page_grid = has_page_text and len(page.get_cdrawings()) >= 8
 
             any_text = any_text or has_page_text
             any_images = any_images or has_page_images
@@ -99,7 +102,7 @@ def _analyze_pdf(file_bytes: bytes, filename: str) -> DocumentProfile:
         return DocumentProfile(
             filename=filename, extension="pdf", level=level, recommended_path=path,
             pages=num_pages, has_text_layer=any_text, has_tables=any_tables,
-            has_images=any_images, page_strategies=page_strategies,
+            has_images=any_images, page_strategies=page_strategies, page_texts=page_texts,
         )
     finally:
         doc.close()

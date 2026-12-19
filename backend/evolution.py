@@ -67,12 +67,15 @@ def run_spherical_two_means(
 
 def load_members(cur, shard_id):
     cur.execute(
-        '''SELECT id, filename, "fileSize", "docVector"::text AS vector_text
+        '''SELECT id, filename, "fileSize", "routingStatus", "docVector"::text AS vector_text
            FROM documents WHERE "shardId" = %s ORDER BY "createdAt", id''',
         (shard_id,),
     )
     docs = cur.fetchall()
     for doc in docs:
+        if doc.get("routingStatus") == "NEEDS_REVIEW":
+            doc["vector"] = None
+            continue
         if doc["vector_text"]:
             doc["vector"] = parse_pg_vector(doc["vector_text"])
             continue
@@ -119,7 +122,8 @@ def save_state(cur, shard_id, count, size, resultant, centroid, stats, now):
 def reconcile_shard(cur, shard_id, now, docs=None):
     if docs is None:
         docs = load_members(cur, shard_id)
-    vectors = [doc["vector"] for doc in docs if doc["vector"] is not None]
+    accepted = [doc for doc in docs if doc.get("routingStatus") != "NEEDS_REVIEW"]
+    vectors = [doc["vector"] for doc in accepted if doc["vector"] is not None]
     if vectors:
         resultant, centroid, stats = member_state(vectors)
         if len(vectors) == 1:
@@ -132,14 +136,14 @@ def reconcile_shard(cur, shard_id, now, docs=None):
         stats = (0, 0.0, 0.0)
 
     # A partial sum cannot safely drive the constant-time cohesion gate.
-    if len(vectors) != len(docs):
+    if len(vectors) != len(accepted):
         resultant = None
     size = sum(doc["fileSize"] for doc in docs)
     save_state(cur, shard_id, len(docs), size, resultant, centroid, stats, now)
     return np.asarray(centroid)
 
 
-def record_addition(cur, shard_id, vector, now):
+def record_addition(cur, shard_id, vector, now, *, review: bool = False):
     cur.execute(
         '''SELECT "resultant"::text AS total, "docCount", "simCount", "simMean", "simM2",
                   (SELECT sum("fileSize") FROM documents WHERE "shardId" = s.id) AS bytes
@@ -147,6 +151,13 @@ def record_addition(cur, shard_id, vector, now):
         (shard_id,),
     )
     shard = cur.fetchone()
+    if review:
+        cur.execute(
+            '''UPDATE knowledge_shards SET "docCount" = "docCount" + 1,
+               "storageSize" = %s, "updatedAt" = %s WHERE id = %s''',
+            (format_storage_size(shard["bytes"]), now, shard_id),
+        )
+        return
     if not shard["total"] or vector is None:
         reconcile_shard(cur, shard_id, now)
         return
@@ -178,13 +189,16 @@ def maybe_split_shard(cur, shard_id: str, now: datetime) -> Optional[Dict]:
             return None
 
     doc_records = load_members(cur, shard_id)
+    pending = [doc for doc in doc_records if doc.get("routingStatus") == "NEEDS_REVIEW"]
+    doc_records = [doc for doc in doc_records if doc.get("routingStatus") != "NEEDS_REVIEW"]
     if len(doc_records) < SPLIT_MIN_DOCS:
         return None
     doc_vectors = [doc["vector"] for doc in doc_records]
     if any(vector is None for vector in doc_vectors):
         return None
     if not shard["total"]:
-        reconcile_shard(cur, shard_id, now, doc_records)
+        reconcile_shard(cur, shard_id, now, doc_records + pending)
+    if not shard["total"] or pending:
         total = np.sum(doc_vectors, axis=0, dtype=np.float64)
         if compute_resultant_cohesion(total, len(doc_vectors)) >= SPLIT_COHESION_THRESHOLD:
             return None
@@ -237,7 +251,7 @@ def maybe_split_shard(cur, shard_id: str, now: datetime) -> Optional[Dict]:
         (new_shard_id, move_ids),
     )
 
-    reconcile_shard(cur, shard_id, now, keep_docs)
+    reconcile_shard(cur, shard_id, now, keep_docs + pending)
     reconcile_shard(cur, new_shard_id, now, move_docs)
 
     return {
