@@ -6,15 +6,18 @@ import re
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from random import Random
 
 import numpy as np
 
 from . import metrics
-from .datasets import load_builtin_corpus
+from .datasets import Dataset, load_builtin_corpus
 
 # Production modules use backend-relative imports when launched by FastAPI.
 BACKEND = Path(__file__).resolve().parents[1]
@@ -26,13 +29,15 @@ import evolution
 import router
 from ingestion import chunk_text
 from core.contracts import Evidence
-from core.merge import fuse_evidence_lists
+from core.merge import deduplicate, fuse_evidence_lists
 
 ABSTAIN_BELOW = 0.20
 MMR_LAMBDA = 0.70
 RRF_K = 60
 MIN_BRANCH_DEPTH = 80
-PRESETS = {"naive_dense": "exhaustive_dense", "adaptive_cskg_rrf_mmr": "gas2_cskg_rrf_mmr"}
+PRESETS = {"naive_dense": "exhaustive_dense", "adaptive_cskg_rrf": "gas2_cskg_rrf + deduplication"}
+RRF_MODES = ("gas2_cskg_rrf", "gas2_cskg_rrf_mmr", "adaptive_cskg_rrf")
+SCALE_MODES = ("exhaustive_dense", "gas2_centroid_only", "gas2_plus_cskg", "gas2_cskg_rrf")
 
 
 def tokens(text):
@@ -230,7 +235,7 @@ class Corpus:
         return np.asarray(vectors)
 
 
-def fuse_chunks(corpus, dense, lexical, depth):
+def fuse_chunks(corpus, dense, lexical, depth, *, dedup: bool = False):
     dense_ids = sorted(dense, key=lambda i: (-dense[i], i))[:depth]
     matches = [i for i in lexical if lexical[i] > 0]
     lexical_ids = sorted(matches, key=lambda i: (-lexical[i], i))[:depth]
@@ -243,6 +248,8 @@ def fuse_chunks(corpus, dense, lexical, depth):
         )
     groups = [[evidence[i] for i in dense_ids], [evidence[i] for i in lexical_ids]]
     fused = fuse_evidence_lists(groups, rrf_k=RRF_K)
+    if dedup:
+        fused = deduplicate(fused)
     return {int(item.chunk_id): item.calibrated_score for item in fused}
 
 
@@ -271,8 +278,8 @@ def rank_candidates(corpus, ids, vector, terms, mode, depth):
         lexical = {}
         for i in ids:
             lexical[i] = len(terms & corpus.terms[i]) / max(1, len(terms))
-        if mode in ("gas2_cskg_rrf", "gas2_cskg_rrf_mmr"):
-            scores = fuse_chunks(corpus, dense, lexical, depth)
+        if mode in RRF_MODES:
+            scores = fuse_chunks(corpus, dense, lexical, depth, dedup=mode == "adaptive_cskg_rrf")
         else:
             scores = {i: 0.75 * dense[i] + 0.25 * lexical[i] for i in ids}
 
@@ -281,7 +288,7 @@ def rank_candidates(corpus, ids, vector, terms, mode, depth):
         owner = corpus.owners[i]
         if owner not in best or scores[i] > scores[best[owner]]:
             best[owner] = i
-    if mode in ("gas2_cskg_rrf", "gas2_cskg_rrf_mmr"):
+    if mode in RRF_MODES:
         ranked = list(best.values())
     else:
         ranked = sorted(best.values(), key=lambda i: (-scores[i], corpus.owners[i]))
@@ -311,10 +318,16 @@ class Index:
                 labels[member] = i
                 self.postings[i].extend(corpus.chunk_ids[member])
         self.counts = {i: len(ids) for i, ids in self.postings.items()}
-        domains = [doc.domain for doc in corpus.documents]
-        self.ari = metrics.adjusted_rand_index(domains, labels) if all(domains) else None
+        self.labels = labels
 
-    def measure(self, mode, cutoffs=()):
+    @property
+    def ari(self) -> float | None:
+        domains = [doc.domain for doc in self.corpus.documents]
+        if not all(domains) or len(set(domains)) < 2:
+            return None
+        return metrics.adjusted_rand_index(domains, self.labels)
+
+    def measure(self, mode: str, cutoffs: Sequence[int] = (), *, sweep_scores: bool = False) -> dict:
         samples, rankings = [], []
         positive_scores, negative_scores = [], []
         shard_hits = 0
@@ -356,6 +369,8 @@ class Index:
             top_k_sweep={str(k): sweep[str(k)] for k in cutoffs},
         )
         result.update(metrics.abstention_metrics(positive_scores, negative_scores, ABSTAIN_BELOW))
+        if sweep_scores:
+            result["abstention_sweep"] = metrics.abstention_sweep(positive_scores, negative_scores)
         for key, value in metrics.latency_percentiles(samples).items():
             result[f"latency_{key}_ms"] = value
         return result
@@ -370,7 +385,52 @@ def dataset_digest(documents, queries):
     return digest.hexdigest()
 
 
-def run_evaluation(embedder="deterministic", dataset=None, top_k_sweep=()):
+def run_scale_sweep(corpus: Corpus, sizes: Sequence[int], seed: int = 42,
+                    cutoffs: Sequence[int] = ()) -> list[dict]:
+    """Use nested samples, fixed queries and shared, immutable embedding arrays."""
+    if not sizes or min(sizes) < 1:
+        raise ValueError("Scale sizes must be positive")
+    points = sorted({min(size, len(corpus.documents)) for size in sizes})
+    rng = Random(seed)
+    candidates = corpus.queries.copy()
+    rng.shuffle(candidates)
+    required: set[str] = set()
+    cohort = []
+    for row in candidates:
+        gold = row[0].relevant_doc_ids
+        if len(required.union(gold)) <= points[0]:
+            required.update(gold)
+            cohort.append(row)
+    if not required and any(q.answerable for q, _, _ in candidates):
+        raise ValueError("Increase the smallest scale size to fit a complete gold set")
+    order = list(range(len(corpus.documents)))
+    rng.shuffle(order)
+    order.sort(key=lambda i: corpus.documents[i].id not in required)
+    rows = []
+    for size in points:
+        positions = sorted(order[:size])
+        subset = copy(corpus)
+        subset.queries = cohort
+        subset.documents = [corpus.documents[i] for i in positions]
+        subset.entities = [corpus.entities[i] for i in positions]
+        subset.chunk_ids = [corpus.chunk_ids[i] for i in positions]
+        subset.fingerprints = corpus.fingerprints[positions]
+        start = time.perf_counter_ns()
+        index = Index(subset, subset.fingerprints)
+        elapsed = (time.perf_counter_ns() - start) / 1e6
+        rows.append({
+            "documents": size, "chunks": sum(index.counts.values()), "queries": len(cohort),
+            "index_build_ms": elapsed, "shard_count": len(index.postings),
+            "splits_triggered": index.splits,
+            "results": {mode: index.measure(mode, cutoffs) for mode in SCALE_MODES},
+        })
+    return rows
+
+
+def run_evaluation(
+    embedder: str = "deterministic", dataset: Dataset | None = None, top_k_sweep: Sequence[int] = (),
+    *, abstention_sweep: bool = False, scale_sweep: Sequence[int] = (), seed: int = 42,
+) -> dict:
     cutoffs = tuple(dict.fromkeys(top_k_sweep))
     if any(type(k) is not int or k <= 0 for k in cutoffs):
         raise ValueError("K must be a positive integer")
@@ -378,13 +438,15 @@ def run_evaluation(embedder="deterministic", dataset=None, top_k_sweep=()):
     corpus = Corpus(documents, queries, get_encoder(embedder))
     base = Index(corpus, corpus.fingerprints)
     results = {}
+    operating_points = {}
     for mode in (
         "exhaustive_dense", "exhaustive_hybrid", "gas2_centroid_only", "gas2_plus_cskg",
-        "gas2_cskg_rrf", "gas2_cskg_rrf_mmr",
+        *RRF_MODES,
     ):
-        results[mode] = base.measure(mode, cutoffs)
-    for name, mode in PRESETS.items():
-        results[name] = results[mode]
+        results[mode] = base.measure(mode, cutoffs, sweep_scores=abstention_sweep)
+        if abstention_sweep:
+            operating_points[mode] = results[mode].pop("abstention_sweep")
+    results["naive_dense"] = results["exhaustive_dense"]
     reference = results["gas2_plus_cskg"]
     results["fingerprint_ablation"] = {
         "sf": reference,
@@ -394,7 +456,7 @@ def run_evaluation(embedder="deterministic", dataset=None, top_k_sweep=()):
     for threshold in (0.42, 0.60):
         index = Index(corpus, corpus.fingerprints, threshold)
         results["threshold_ablation"][f"fixed_{threshold:.2f}"] = index.measure("gas2_plus_cskg", cutoffs)
-    return {
+    report = {
         "embedder": embedder,
         "model": "all-MiniLM-L6-v2" if embedder == "real" else "blake2b-amfs-4-unigram-bigram",
         "dataset_sha256": dataset_digest(documents, queries),
@@ -406,3 +468,8 @@ def run_evaluation(embedder="deterministic", dataset=None, top_k_sweep=()):
         "chunks": len(corpus.chunks), "results": results,
         "lexical": "unique query token coverage (in-memory approximation of ts_rank)",
     }
+    if abstention_sweep:
+        report["abstention_sweep"] = operating_points
+    if scale_sweep:
+        report["scale_sweep"] = run_scale_sweep(corpus, scale_sweep, seed, cutoffs)
+    return report

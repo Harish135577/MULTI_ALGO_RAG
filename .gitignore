@@ -32,3 +32,5 @@ node_modules/
 
 !.env.example
 rag-*.dump
+
+backend/eval/.cache/
