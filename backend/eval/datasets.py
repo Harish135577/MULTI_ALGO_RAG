@@ -273,21 +273,25 @@ def qrels_path(directory: Path) -> Path:
 
 
 def _beir_row(row: dict) -> tuple[str, str]:
-    key = str(row.get("_id", "")).strip()
-    text = (row.get("text") or row.get("title") or "").replace("\x00", "").strip()
-    if not key or row.get("_id") is None or not text:
-        raise ValueError("BEIR records require an _id and nonempty text or title")
+    if not isinstance(row, dict) or row.get("_id") is None or not str(row["_id"]).strip():
+        raise ValueError("BEIR records require an _id")
+    key = str(row["_id"]).strip()
+    text = (row.get("text") or "").replace("\x00", "").strip()
+    if not text:
+        text = (row.get("title") or "").replace("\x00", "").strip()
     return key, text
 
 
 def _beir_queries(directory: Path, domain: str) -> list[Query]:
+    # Remove blank passages before judgments count toward sampling limits.
+    blank_docs = {key for key, text in map(_beir_row, _records(directory / "corpus.jsonl")) if not text}
     judgments: dict[str, dict[str, None]] = {}
     with qrels_path(directory).open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream, delimiter="\t")
         if not {"query-id", "corpus-id", "score"}.issubset(reader.fieldnames or []):
             raise ValueError("Expected BEIR query-id, corpus-id and score columns")
         for row in reader:
-            if float(row["score"]) > 0:
+            if row["corpus-id"] not in blank_docs and float(row["score"]) > 0:
                 judgments.setdefault(row["query-id"], {})[row["corpus-id"]] = None
     queries = []
     seen = set()
@@ -296,7 +300,7 @@ def _beir_queries(directory: Path, domain: str) -> list[Query]:
         if key in seen:
             raise ValueError(f"Duplicate query id {key}")
         seen.add(key)
-        if key in judgments:
+        if text and key in judgments:
             queries.append(Query(key, text, tuple(judgments[key]), domain))
     if not queries or judgments.keys() - seen:
         raise ValueError(f"Missing positively judged queries in {directory}")
@@ -333,7 +337,7 @@ def _sample_beir(
         if key in seen:
             raise ValueError(f"Duplicate corpus id {key}")
         seen.add(key)
-        if key in excluded:
+        if not text or key in excluded:
             continue
         doc = Document(key, row.get("title") or "untitled", text, domain)
         if capacity is None or key in required:

@@ -42,6 +42,20 @@ def test_sample_keeps_complete_judgments(tmp_path: Path, split: str) -> None:
         load_beir_dataset(path, max_docs=1)
 
 
+def test_skips_blank_beir_records_and_their_judgments(tmp_path: Path) -> None:
+    path = collection(tmp_path / "finance")
+    for filename in ("corpus.jsonl", "queries.jsonl"):
+        with (path / filename).open("a", encoding="utf-8") as stream:
+            stream.write('{"_id": "blank", "title": "", "text": "   "}\n')
+    with (path / "qrels/test.tsv").open("a", encoding="utf-8") as stream:
+        stream.write("0\tblank\t1\nblank\t0\t1\n")
+
+    docs, queries = load_beir_dataset(path)
+    assert [doc.id for doc in docs] == [str(i) for i in range(12)]
+    assert [query.id for query in queries] == [str(i) for i in range(5)]
+    assert queries[0].relevant_doc_ids == ("0", "1")
+
+
 def test_domain_and_holdout_isolation(tmp_path: Path) -> None:
     paths = [collection(tmp_path / name) for name in ("science", "finance")]
     docs, queries = load_multi_beir_datasets(paths)
