@@ -69,7 +69,8 @@ class ScraperClient:
             payload["delay_sec"] = delay_sec
 
         try:
-            async with httpx.AsyncClient(timeout=self.crawl_timeout_sec) as client:
+            timeout = httpx.Timeout(self.crawl_timeout_sec, connect=3.0)
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as client:
                 resp = await client.post(f"{self.base_url}/api/crawl", json=payload)
                 resp.raise_for_status()
                 return resp.json()

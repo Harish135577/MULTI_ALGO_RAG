@@ -188,13 +188,15 @@ def test_ingestion_runs_off_thread_and_locks_before_insert(api, automatic):
     app.update_cskg_edges_for_shard = Mock(return_value=[])
     file = SimpleNamespace(filename="test.txt", read=AsyncMock(return_value=b"text"))
     if automatic:
-        result = asyncio.run(app.auto_upload_documents([file], True))
+        result = asyncio.run(app.auto_upload_documents([file], False))
         assert result["results"][0]["action"] == "NEEDS_REVIEW"
     else:
         assert asyncio.run(app.upload_document("s", file))["status"] == "success"
     locks = ["lock", "lock"] if automatic else ["lock"]
     assert events == ["embed", *locks, "insert"]
     app.record_addition.assert_called_once()
+    if automatic:
+        assert app.record_addition.call_args.kwargs["review"] is True
 
 
 @pytest.mark.parametrize("operation", ["copy", "delete", "merge"])

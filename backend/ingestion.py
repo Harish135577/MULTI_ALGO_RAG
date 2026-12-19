@@ -32,6 +32,7 @@ def analyze_and_extract(file_bytes: bytes, filename: str) -> tuple[str, Document
         f"Pages={profile.pages}, Tables={profile.has_tables}, Images={profile.has_images}"
     )
     text = extract_with_ucel(file_bytes, profile).replace("\x00", "")
+    profile.page_texts.clear()
     return text, profile
 
 

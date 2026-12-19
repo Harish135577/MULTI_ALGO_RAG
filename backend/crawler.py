@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -7,32 +8,24 @@ import re
 import socket
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from typing import Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import unquote, urljoin, parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 import numpy as np
 from psycopg2.extras import execute_values
 
-from analyzer import QuarantineError
 from ingestion import analyze_and_extract, chunk_text, generate_embeddings
 from scraper_client import ScraperClient, ScraperServiceError, to_rag_documents
 
 logger = logging.getLogger("crawler")
 
-SCRAPER_API_URL = os.getenv("SCRAPER_API_URL", "http://127.0.0.1:8001")
+SCRAPER_API_URL = os.getenv("SCRAPER_API_URL", "").strip()
+HEADERS = {"User-Agent": "MultiAlgoRAG/1.1 (rack crawler)", "Accept-Encoding": "identity"}
 
-# Standard browser headers used only for direct hosted-document downloads (PDF/DOCX/etc.)
-BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "*/*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
 
 # Tracking params stripped during canonicalization
 STRIP_PARAMS = {
@@ -47,7 +40,7 @@ HOSTED_DOC_EXTENSIONS = {
 }
 
 # Binary media blocked from wasting rack MAX DATA budget
-BLOCKED_MIME_PREFIXES = ("audio/", "video/", "font/", "application/octet-stream")
+BLOCKED_MIME_PREFIXES = ("audio/", "video/", "font/")
 
 
 def vec_to_pg(vec: List[float]) -> str:
@@ -59,84 +52,170 @@ def canonicalize_url(raw_url: str) -> str:
     scheme = parsed.scheme.lower() or "https"
     netloc = parsed.netloc.lower()
     path = re.sub(r"/+", "/", parsed.path) or "/"
-    if path != "/" and path.endswith("/"):
-        path = path[:-1]
     clean_query = [(k, v) for k, v in parse_qsl(parsed.query) if k.lower() not in STRIP_PARAMS]
     return urlunparse((scheme, netloc, path, "", urlencode(clean_query), ""))
 
 
-def is_safe_url(url: str) -> Tuple[bool, str]:
-    """SSRF Guardrail: blocks localhost, loopback, link-local, and private RFC1918 IPs."""
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return False, f"Blocked scheme: {parsed.scheme}"
-    hostname = parsed.hostname
-    if not hostname:
-        return False, "Missing hostname"
-    if hostname in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
-        return False, "Blocked loopback host"
+class CrawlError(ValueError):
+    """A crawl failure safe to display in the rack UI."""
+
+
+def _public_address(url: str) -> str:
     try:
-        ip_str = socket.gethostbyname(hostname)
-        ip_obj = ipaddress.ip_address(ip_str)
-        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
-            return False, f"Blocked private/reserved IP: {ip_str}"
-    except Exception as e:
-        return False, f"DNS resolution failed: {e}"
-    return True, "OK"
+        target = httpx.URL(url)
+        parsed = urlparse(url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or "@" in parsed.netloc or "\\" in url or "%" in parsed.netloc
+                or target.host != parsed.hostname or parsed.port == 0):
+            raise CrawlError("SSRF blocked: invalid target URL.")
+        records = socket.getaddrinfo(target.host, target.port or 443, type=socket.SOCK_STREAM)
+    except CrawlError:
+        raise
+    except (httpx.InvalidURL, ValueError, UnicodeError):
+        raise CrawlError("Invalid crawl URL.") from None
+    except OSError:
+        raise CrawlError("DNS resolution failed.") from None
+    if not records:
+        raise CrawlError("DNS returned no addresses.")
+    for record in records:
+        ip = ipaddress.ip_address(record[4][0])
+        if (not ip.is_global or ip.is_reserved or ip.is_multicast or ip.is_loopback
+                or ip.is_link_local or str(ip) == "168.63.129.16"
+                or isinstance(ip, ipaddress.IPv6Address) and (
+                    ip.ipv4_mapped or ip.sixtofour or ip.teredo or ip.is_site_local
+                    or ip in ipaddress.ip_network("64:ff9b::/96"))):
+            raise CrawlError("SSRF blocked: target is not a public address.")
+    return records[0][4][0]
+
+
+def _in_scope(base: str, url: str) -> bool:
+    try:
+        root, target = urlparse(base), urlparse(url)
+        prefix = unquote(root.path).rstrip("/")
+        path = unquote(target.path)
+        return (target.netloc == root.netloc and (target.scheme == root.scheme or
+                (root.scheme == "http" and target.scheme == "https"))
+                and "\\" not in path and "%" not in path and ".." not in path.split("/")
+                and (path == prefix or path.startswith(prefix + "/")))
+    except ValueError:
+        return False
+
+
+async def _fetch(base: str, url: str, cap: int) -> tuple[bytes, str, str]:
+    try:
+        async with asyncio.timeout(20), httpx.AsyncClient(
+            headers=HEADERS, timeout=8, trust_env=False, follow_redirects=False,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ) as client:
+            for _ in range(5):
+                if not _in_scope(base, url):
+                    raise CrawlError("SSRF blocked: redirect outside the rack host or path.")
+                address = await asyncio.to_thread(_public_address, url)
+                target = httpx.URL(url)
+                async with client.stream(
+                    "GET", target.copy_with(host=address),
+                    headers={"Host": target.netloc.decode("ascii")},
+                    extensions={"sni_hostname": target.host},
+                ) as response:
+                    if response.is_redirect and response.headers.get("location"):
+                        url = urljoin(url, response.headers["location"])
+                        continue
+                    if not response.is_success:
+                        raise CrawlError(f"Target returned HTTP {response.status_code}.")
+                    mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if mime.startswith(BLOCKED_MIME_PREFIXES):
+                        raise CrawlError("Unsupported media type.")
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise CrawlError("Unsupported compressed response.")
+                    length = response.headers.get("content-length", "")
+                    if length.isdigit() and int(length) > cap:
+                        raise CrawlError("Response exceeds the file or rack size limit.")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes(16384):
+                        if len(body) + len(chunk) > cap:
+                            raise CrawlError("Response exceeds the file or rack size limit.")
+                        body.extend(chunk)
+                    return bytes(body), mime, url
+            raise CrawlError("Too many redirects.")
+    except (TimeoutError, httpx.TimeoutException):
+        raise CrawlError("Target request timed out.") from None
+    except (httpx.HTTPError, httpx.InvalidURL, OSError):
+        raise CrawlError("Could not connect to the target or verify TLS.") from None
+
+
+class PageParser(HTMLParser):
+    excluded = {"nav", "script", "style", "noscript", "footer", "header", "svg", "aside", "template"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden: list[str] = []
+        self.links: list[str] = []
+        self.text: list[str] = []
+        self.title = ""
+        self.in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self.excluded:
+            self.hidden.append(tag)
+        elif tag == "title":
+            self.in_title = True
+        elif tag == "a" and len(self.links) < 500:
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(href)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.hidden and self.hidden[-1] == tag:
+            self.hidden.pop()
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title += data.strip()
+        elif not self.hidden and data.strip():
+            self.text.append(data.strip())
+
+
+async def _crawl_html(base: str, limit: int, remaining: int, file_cap: int) -> dict:
+    queue = deque([base])
+    seen = {base}
+    pages = []
+    used = 0
+    while queue and used < remaining:
+        url = queue.popleft()
+        try:
+            body, mime, final = await _fetch(base, url, min(file_cap, remaining - used))
+        except CrawlError as exc:
+            if url == base:
+                raise
+            pages.append({"url": url, "warning": str(exc)})
+            continue
+        used += len(body)
+        if mime and mime not in {"text/html", "application/xhtml+xml", "text/plain"}:
+            pages.append({"url": url, "warning": "Unsupported page type."})
+            continue
+        parser = PageParser()
+        parser.feed(body.decode("utf-8", errors="replace"))
+        parser.close()
+        pages.append({"url": final, "title": parser.title, "markdown": " ".join(parser.text),
+                      "tier_used": "BUILTIN_HTML"})
+        seen.add(canonicalize_url(final))
+        for href in parser.links:
+            if len(seen) >= limit:
+                break
+            try:
+                link = canonicalize_url(urljoin(final, href))
+            except ValueError:
+                continue
+            if link not in seen and _in_scope(base, link):
+                seen.add(link)
+                queue.append(link)
+    return {"pages": pages, "stats": {"total_bytes_downloaded": used}}
 
 
 def _map_tier_to_dia(tier_used: str) -> str:
-    """Maps microservice tiers (T1_CURL_CFFI / T2_PLAYWRIGHT) to Web-DIA labels (W0 / W1)."""
-    if tier_used == "T2_PLAYWRIGHT":
-        return "W1"
-    return "W0"
-
-
-async def _stream_fetch_hosted_doc(
-    url: str,
-    max_file_bytes: int,
-    remaining_rack_bytes: int,
-) -> Tuple[Optional[bytes], str, int, Optional[str]]:
-    """
-    Budget-enforced streaming download for direct hosted documents (PDF, DOCX, ZIP, images)
-    handed off to Phase 1 DIA -> UCEL.
-    """
-    byte_cap = min(max_file_bytes, remaining_rack_bytes)
-    if byte_cap <= 0:
-        return None, "", 0, "Rack MAX DATA budget exhausted"
-
-    async with httpx.AsyncClient(headers=BROWSER_HEADERS) as client:
-        try:
-            head_resp = await client.head(url, follow_redirects=True, timeout=8.0)
-            cl = head_resp.headers.get("content-length")
-            if cl and cl.isdigit() and int(cl) > byte_cap:
-                return None, head_resp.headers.get("content-type", ""), head_resp.status_code, (
-                    f"Skipped via HEAD: {int(cl)} bytes exceeds cap ({byte_cap} bytes)"
-                )
-        except Exception:
-            pass
-
-        try:
-            async with client.stream("GET", url, follow_redirects=True, timeout=20.0) as resp:
-                status = resp.status_code
-                mime = (resp.headers.get("content-type") or "application/octet-stream").split(";")[0].strip().lower()
-
-                if status in (403, 429) or resp.headers.get("x-amzn-waf-action"):
-                    return None, mime, status, f"FIREWALL_BLOCK: HTTP {status} (Bot/WAF Protected)"
-                if status >= 400:
-                    return None, mime, status, f"HTTP {status}"
-                if mime.startswith(BLOCKED_MIME_PREFIXES) and mime != "application/octet-stream":
-                    return None, mime, status, f"Blocked media MIME: {mime}"
-
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes(chunk_size=16384):
-                    buf.extend(chunk)
-                    if len(buf) > byte_cap:
-                        return None, mime, status, f"Aborted mid-stream: exceeded {byte_cap} bytes cap"
-
-                return bytes(buf), mime, status, None
-        except Exception as e:
-            return None, "", 0, f"Fetch error: {str(e)}"
+    return "W1" if tier_used == "T2_PLAYWRIGHT" else "W0"
 
 
 def _compute_micro_centroids(vectors: List[List[float]], max_k: int = 3) -> List[Tuple[List[float], int]]:
@@ -265,17 +344,14 @@ def _persist_document_chunks(
 
 
 async def crawl_rack(conn, rack_id: str, max_pages_safety: int = 40) -> dict:
-    """
-    Executes a budget-enforced Web-DIA crawl for a single Scraping Rack:
-      - Direct hosted documents (PDF/DOCX/XLSX/ZIP/images) -> Phase 1 DIA + UCEL.
-      - Standard web pages & SPAs -> Delegated to standalone web-scraper-api (:8001).
-    Stores Clean Markdown in document_chunks.content and micro-centroids in rack_centroids.
-    """
+    """Index a hosted document or a bounded set of pages from one rack."""
+    if not 1 <= max_pages_safety <= 40:
+        raise CrawlError("Page limit must be between 1 and 40.")
     with conn.cursor() as cur:
         cur.execute('SELECT * FROM scraping_racks WHERE id = %s;', (rack_id,))
         rack = cur.fetchone()
         if not rack:
-            raise ValueError("Scraping Rack not found.")
+            raise CrawlError("Scraping Rack not found.")
 
         cur.execute(
             'SELECT DISTINCT "contentHash" FROM document_chunks WHERE "rackId" = %s AND "contentHash" IS NOT NULL;',
@@ -283,17 +359,23 @@ async def crawl_rack(conn, rack_id: str, max_pages_safety: int = 40) -> dict:
         )
         existing_hashes: Set[str] = {row["contentHash"] for row in cur.fetchall() if row.get("contentHash")}
 
-    base_url = canonicalize_url(rack["url"])
-    safe, reason = is_safe_url(base_url)
-    if not safe:
-        raise ValueError(f"SSRF Block: {reason}")
+    try:
+        if urlparse(rack["url"]).scheme not in {"http", "https"}:
+            raise CrawlError("SSRF blocked: only HTTP and HTTPS are allowed.")
+        base_url = canonicalize_url(rack["url"])
+    except CrawlError:
+        raise
+    except ValueError:
+        raise CrawlError("Invalid rack URL.") from None
 
-    max_data_mb = float(rack.get("maxDataMb") or rack.get("max_data_mb") or rack.get("maxdatamb") or 500)
-    max_file_mb = float(rack.get("maxFileSizeMb") or rack.get("max_file_size_mb") or rack.get("maxfilesizemb") or 10)
+    max_data_mb = float(rack.get("maxDataMb", 500))
+    max_file_mb = float(rack.get("maxFileSizeMb", 10))
     max_data_bytes = int(max_data_mb * 1024 * 1024)
     max_file_bytes = int(max_file_mb * 1024 * 1024)
     used_bytes = int(rack.get("usedBytes") or rack.get("used_bytes") or rack.get("usedbytes") or 0)
 
+    if max_file_bytes <= 0:
+        raise CrawlError("The rack file limit must be positive.")
     remaining_bytes = max_data_bytes - used_bytes
     if remaining_bytes <= 0:
         return {
@@ -312,103 +394,102 @@ async def crawl_rack(conn, rack_id: str, max_pages_safety: int = 40) -> dict:
     w1_count = 0
     w2_count = 0
     all_page_vectors: List[List[float]] = []
-    firewall_warning: Optional[str] = None
+    warning: Optional[str] = None
 
     ext = urlparse(base_url).path.lower().rsplit(".", 1)[-1] if "." in urlparse(base_url).path else ""
 
-    # ------------------------------------------------------------------
-    # PATH A: Direct Hosted Document -> Phase 1 DIA + UCEL
-    # ------------------------------------------------------------------
     if ext in HOSTED_DOC_EXTENSIONS:
+        from analyzer import QuarantineError
+
         t0 = time.perf_counter()
-        body, mime, _status, err = await _stream_fetch_hosted_doc(base_url, max_file_bytes, remaining_bytes)
-        if err or body is None:
-            w2_count += 1
-            pages_skipped += 1
-            logger.info("[W2 SKIP] %s -> %s", base_url, err)
-            if err and err.startswith("FIREWALL_BLOCK"):
-                firewall_warning = (
-                    f"Target site blocked automated download ({err.replace('FIREWALL_BLOCK: ', '')})."
-                )
-        else:
-            used_bytes += len(body)
-            try:
-                fname = urlparse(base_url).path.split("/")[-1] or f"download.{ext}"
-                extracted_md, doc_profile = analyze_and_extract(body, fname)
-                extracted_md = (extracted_md or "").replace("\x00", "").strip()
-                if len(extracted_md) < 50:
+        body, mime, _ = await _fetch(base_url, base_url, min(max_file_bytes, remaining_bytes))
+        used_bytes += len(body)
+        try:
+            fname = urlparse(base_url).path.split("/")[-1] or f"download.{ext}"
+            extracted_md, doc_profile = await asyncio.to_thread(analyze_and_extract, body, fname)
+            warning = doc_profile.warning
+            extracted_md = (extracted_md or "").replace("\x00", "").strip()
+            if not extracted_md:
+                pages_skipped += 1
+            else:
+                content_hash = hashlib.sha256(extracted_md.encode("utf-8")).hexdigest()
+                if content_hash in existing_hashes:
                     pages_skipped += 1
                 else:
-                    content_hash = hashlib.sha256(extracted_md.encode("utf-8")).hexdigest()
-                    if content_hash in existing_hashes:
-                        pages_skipped += 1
-                    else:
-                        fetch_ms = (time.perf_counter() - t0) * 1000.0
-                        vec = _persist_document_chunks(
-                            conn=conn,
-                            rack_id=rack_id,
-                            current_url=base_url,
-                            title=fname,
-                            mime=mime,
-                            dia_level=doc_profile.level,
-                            extraction_path=mime,
-                            extracted_md=extracted_md,
-                            content_hash=content_hash,
-                            json_ld_data=[],
-                            fetch_ms=fetch_ms,
-                        )
-                        if vec is not None:
-                            all_page_vectors.append(vec)
-                            existing_hashes.add(content_hash)
-                            pages_indexed += 1
-                            w0_count += 1
-            except QuarantineError as qe:
-                w2_count += 1
-                pages_skipped += 1
-                logger.info("[L4 QUARANTINE] %s -> %s", base_url, qe.reason)
-                firewall_warning = f"Document quarantined by Phase 1 DIA: {qe.reason}"
+                    fetch_ms = (time.perf_counter() - t0) * 1000.0
+                    vec = await asyncio.to_thread(
+                        _persist_document_chunks,
+                        conn=conn,
+                        rack_id=rack_id,
+                        current_url=base_url,
+                        title=fname,
+                        mime=mime,
+                        dia_level=doc_profile.level,
+                        extraction_path=mime,
+                        extracted_md=extracted_md,
+                        content_hash=content_hash,
+                        json_ld_data=[],
+                        fetch_ms=fetch_ms,
+                    )
+                    if vec is not None:
+                        all_page_vectors.append(vec)
+                        existing_hashes.add(content_hash)
+                        pages_indexed += 1
+                        w0_count += 1
+        except QuarantineError:
+            w2_count += 1
+            pages_skipped += 1
+            warning = "Document quarantined during extraction."
 
-    # ------------------------------------------------------------------
-    # PATH B: Standard Web Pages & SPAs -> web-scraper-api Microservice (:8001)
-    # ------------------------------------------------------------------
     else:
         t0 = time.perf_counter()
-        remaining_mb = max(0.0, remaining_bytes / (1024 * 1024))
-        scraper_client = ScraperClient(base_url=SCRAPER_API_URL)
-
-        try:
-            crawl_response = await scraper_client.crawl(
-                url=base_url,
-                max_pages=max_pages_safety,
-                max_data_mb=remaining_mb,
-                max_file_size_mb=max_file_mb,
-                allow_playwright_fallback=True,
-            )
-        except ScraperServiceError as exc:
-            logger.error("Microservice crawl failed: %s", exc)
-            raise RuntimeError(
-                f"Could not reach web-scraper-api at {SCRAPER_API_URL}. "
-                "Make sure port 8001 is running."
-            ) from exc
+        crawl_response = None
+        if SCRAPER_API_URL:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(_public_address, base_url), timeout=8)
+            except TimeoutError:
+                raise CrawlError("DNS lookup timed out.") from None
+            try:
+                crawl_response = await ScraperClient(base_url=SCRAPER_API_URL).crawl(
+                    url=base_url,
+                    max_pages=max_pages_safety,
+                    max_data_mb=remaining_bytes / (1024 * 1024),
+                    max_file_size_mb=max_file_mb,
+                    allow_playwright_fallback=True,
+                )
+            except (ScraperServiceError, httpx.HTTPError, httpx.InvalidURL, json.JSONDecodeError):
+                logger.info("External scraper unavailable, using local HTML extraction")
+        local = crawl_response is None
+        if local:
+            crawl_response = await _crawl_html(base_url, max_pages_safety, remaining_bytes, max_file_bytes)
 
         total_fetch_ms = (time.perf_counter() - t0) * 1000.0
         documents, skipped = to_rag_documents(crawl_response, existing_hashes=existing_hashes)
         stats = crawl_response.get("stats", {})
-        used_bytes += int(stats.get("total_bytes_downloaded", 0))
+        downloaded = int(stats.get("total_bytes_downloaded", 0))
+        if not local:
+            text_bytes = sum(len(doc["text"].encode("utf-8")) for doc in documents)
+            downloaded = max(downloaded, text_bytes)
+        if not 0 <= downloaded <= remaining_bytes:
+            raise CrawlError("Scraper exceeded the rack size limit.")
+        used_bytes += downloaded
 
         pages_skipped += len(skipped)
         w2_count += len(skipped)
 
         per_page_ms = total_fetch_ms / max(len(documents), 1)
-        for doc in documents:
+        for doc in documents[:max_pages_safety]:
             extracted_md = doc["text"].replace("\x00", "").strip()
-            if len(extracted_md) < 50:
+            if not extracted_md:
                 pages_skipped += 1
                 w2_count += 1
                 continue
 
             meta = doc["metadata"]
             current_url = canonicalize_url(meta.get("source_url") or base_url)
+            if len(extracted_md.encode("utf-8")) > max_file_bytes or not _in_scope(base_url, current_url):
+                pages_skipped += 1
+                continue
             title = meta.get("title") or current_url
             tier_used = meta.get("tier_used") or "T1_CURL_CFFI"
             dia_level = _map_tier_to_dia(tier_used)
@@ -418,7 +499,8 @@ async def crawl_rack(conn, rack_id: str, max_pages_safety: int = 40) -> dict:
                 pages_skipped += 1
                 continue
 
-            vec = _persist_document_chunks(
+            vec = await asyncio.to_thread(
+                _persist_document_chunks,
                 conn=conn,
                 rack_id=rack_id,
                 current_url=current_url,
@@ -442,11 +524,14 @@ async def crawl_rack(conn, rack_id: str, max_pages_safety: int = 40) -> dict:
                     w0_count += 1
 
         if pages_indexed == 0 and skipped:
-            firewall_warning = skipped[0].get("reason")
+            reason = skipped[0].get("reason")
+            if reason == "duplicate_content_hash":
+                warning = "Content already indexed."
+            elif local and reason != "empty_markdown":
+                warning = reason
+            else:
+                warning = "No readable page content found."
 
-    # ------------------------------------------------------------------
-    # Update Rack Stats & Micro-Centroids (k <= 3)
-    # ------------------------------------------------------------------
     now = datetime.now(timezone.utc)
     micro_centroids = _compute_micro_centroids(all_page_vectors, max_k=3)
 
@@ -484,6 +569,6 @@ async def crawl_rack(conn, rack_id: str, max_pages_safety: int = 40) -> dict:
         "web_dia_breakdown": {"W0": w0_count, "W1": w1_count, "W2": w2_count},
         "micro_centroids_stored": len(micro_centroids),
     }
-    if firewall_warning:
-        result["warning"] = firewall_warning
+    if warning or not pages_indexed:
+        result["warning"] = warning or "No new readable content found."
     return result

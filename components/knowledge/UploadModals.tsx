@@ -70,6 +70,14 @@ export function ManageLibraryModal({ shards, onClose, onRefresh, onSelectAll, on
   );
 }
 
+const actionLabels: Record<string, string> = {
+  AUTO_CREATED_SHARD: "New shard",
+  AUTO_ROUTED: "Routed",
+  SKIPPED_DUPLICATE: "Duplicate",
+  NEEDS_REVIEW: "Needs review",
+  UNASSIGNED_LOW_CONFIDENCE: "Unassigned",
+};
+
 export function AutoUploadModal({ onClose, onRefresh }: UploadProps) {
   const [files, setFiles] = useState<File[]>([]);
   const [create, setCreate] = useState(true);
@@ -77,8 +85,21 @@ export function AutoUploadModal({ onClose, onRefresh }: UploadProps) {
   const { busy, error, run } = useMutation();
 
   async function upload() {
-    const data = await autoUpload(files, create);
-    setResults(data.results);
+    setResults([]);
+    for (const file of files) {
+      let result: AutoRouteResult;
+      try {
+        const data = await autoUpload([file], create);
+        if (!data.results[0]) throw new Error("Missing upload result.");
+        result = data.results[0];
+      } catch (cause) {
+        result = {
+          filename: file.name, action: "FAILED", confidence: 0, chunks_stored: 0,
+          error: cause instanceof Error ? cause.message : "Upload failed.",
+        };
+      }
+      setResults(previous => [...previous, result]);
+    }
     setFiles([]);
     onRefresh();
     return "Routing report available.";
@@ -90,7 +111,7 @@ export function AutoUploadModal({ onClose, onRefresh }: UploadProps) {
         <>
           <Button variant="outline" disabled={busy} onClick={onClose}>Close</Button>
           <Button loading={busy} disabled={!files.length} onClick={() => run(upload)}>
-            {busy ? "Routing files…" : "Upload and route"}
+            {busy ? "Processing…" : "Upload and route"}
           </Button>
         </>
       }>
@@ -106,7 +127,12 @@ export function AutoUploadModal({ onClose, onRefresh }: UploadProps) {
             e.target.value = "";
           }} />
       </label>
-      {files.length > 0 && <p className="mt-3 text-sm wrap-anywhere">{files.map((file) => file.name).join(", ")}</p>}
+      {busy && files[results.length] && (
+        <p role="status" className="mt-3 text-sm wrap-anywhere">
+          Processing {results.length + 1} / {files.length}: {files[results.length].name}
+        </p>
+      )}
+      {!busy && files.length > 0 && <p className="mt-3 text-sm wrap-anywhere">{files.map((file) => file.name).join(", ")}</p>}
       <label className="mt-4 flex items-center gap-2 text-sm">
         <input type="checkbox" className="size-4 accent-accent" checked={create} disabled={busy}
           onChange={(e) => setCreate(e.target.checked)} />
@@ -120,8 +146,9 @@ export function AutoUploadModal({ onClose, onRefresh }: UploadProps) {
             <div key={index} className="border-t border-border py-3 text-sm wrap-anywhere">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <strong>{item.filename}</strong>
-                <Badge variant={item.error ? "danger" : "neutral"}>{item.action}</Badge>
+                <Badge variant={item.error ? "danger" : "neutral"}>{item.error ? "Error" : actionLabels[item.action] ?? item.action}</Badge>
               </div>
+              {item.warning && <p>{item.warning}</p>}
               {item.error ? <p className="text-danger">{item.error}</p> : (
                 <p className="text-secondary">
                   {item.shard_title && `${item.shard_title} · `}{item.chunks_stored} chunks · {(item.confidence * 100).toFixed(1)}% confidence

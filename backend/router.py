@@ -1,6 +1,7 @@
 import hashlib
 import math
 import re
+import textwrap
 from collections import Counter
 
 import numpy as np
@@ -62,14 +63,23 @@ def generate_shard_centroid_from_text(text: str) -> list[float]:
 
 def infer_topic_label(filename: str, raw_text: str) -> tuple[str, str]:
     clean_name = re.sub(r"[_\-\.]+", " ", filename.rsplit(".", 1)[0]).strip()
-    tokens = _keywords(raw_text[:3000])
-    top_words = [w.capitalize() for w, _ in Counter(tokens).most_common(2)]
-    if len(clean_name) >= 4:
-        title = clean_name[:40]
-    else:
-        title = " ".join(top_words) or "General Knowledge"
-    category = top_words[0] if top_words else "Auto-Sharded"
-    return title, category
+    sample = f"{clean_name} {raw_text[:4000]}".lower()
+    topics = {
+        "Resumes": r"\b(resume|curriculum vitae|professional experience)\b",
+        "Finance": r"\b(finance|financial|accounting|investments?)\b",
+        "Machine Learning": r"\b(machine learning|neural networks?|deep learning)\b",
+        "Healthcare": r"\b(medical|clinical|healthcare|patients?)\b",
+        "Software Engineering": r"\b(software|programming|databases?)\b",
+    }
+    words = Counter(word for word in _keywords(sample) if 5 <= len(word) <= 20)
+    category = " ".join(word.title() for word, count in words.most_common(2) if count > 1)
+    for label, pattern in topics.items():
+        if re.search(pattern, sample):
+            category = label
+            break
+    category = category or "General Knowledge"
+    title = textwrap.shorten(clean_name, width=48, placeholder="…")
+    return (title if len(title) >= 4 else category), category
 
 
 def compute_adaptive_threshold(sim_count: int, sim_mean: float, sim_m2: float) -> float:
@@ -128,7 +138,7 @@ def compute_welford_from_similarities(similarities) -> tuple[int, float, float]:
     return stats
 
 
-def select_best_candidate_shard(candidates):
+def select_best_candidate_shard(candidates, *, minimum: float = 0.0):
     best = None
     best_score = -math.inf
     for shard in candidates:
@@ -136,7 +146,7 @@ def select_best_candidate_shard(candidates):
         threshold = compute_adaptive_threshold(
             shard["simCount"], shard["simMean"], shard["simM2"]
         )
-        if score >= threshold and score > best_score:
+        if score >= max(minimum, threshold) and score > best_score:
             best = shard
             best_score = score
     return best

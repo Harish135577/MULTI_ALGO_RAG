@@ -23,6 +23,7 @@ pillow_heif.register_heif_opener()
 logger = logging.getLogger("ucel")
 
 _ocr_engine = None
+MAX_PDF_OCR_PAGES = 5
 MAX_ZIP_FILES = 25
 MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB zip-bomb cap
 
@@ -70,10 +71,13 @@ def _clean_html(raw_html: str) -> str:
 
 def _extract_pdf_by_plan(file_bytes: bytes, profile: DocumentProfile) -> str:
     page_outputs = []
+    ocr_pages = 0
+    if profile.page_texts and all(path == "NATIVE" for path in profile.page_strategies):
+        return "\n\n".join(profile.page_texts)
     fitz_doc = fitz.open(stream=file_bytes, filetype="pdf")
     plumber_pdf = None
 
-    needs_plumber = "TABLE" in profile.page_strategies or profile.recommended_path in {"TABLE", "HYBRID"}
+    needs_plumber = "TABLE" in profile.page_strategies
     if needs_plumber:
         try:
             plumber_pdf = pdfplumber.open(io.BytesIO(file_bytes))
@@ -83,24 +87,24 @@ def _extract_pdf_by_plan(file_bytes: bytes, profile: DocumentProfile) -> str:
     try:
         for idx, fitz_page in enumerate(fitz_doc):
             strategy = profile.page_strategies[idx] if idx < len(profile.page_strategies) else "NATIVE"
-            page_text = ""
-
+            page_text = profile.page_texts[idx] if profile.page_texts else fitz_page.get_text("text").strip()
             if strategy == "TABLE" and plumber_pdf and idx < len(plumber_pdf.pages):
-                p_page = plumber_pdf.pages[idx]
-                raw_t = (p_page.extract_text() or "").strip()
-                tables = p_page.extract_tables() or []
-                table_str = "\n".join(_format_table(t) for t in tables if t)
-                page_text = "\n".join(p for p in [raw_t, table_str] if p).strip()
-                if len(page_text) < 20:
-                    page_text = (fitz_page.get_text("text") or "").strip()
-            elif strategy == "NATIVE":
-                page_text = (fitz_page.get_text("text") or "").strip()
+                tables = plumber_pdf.pages[idx].extract_tables() or []
+                page_text = "\n".join([page_text, *(_format_table(t) for t in tables if t)]).strip()
 
-            if strategy == "OCR" or len(page_text) < 15:
-                pix = fitz_page.get_pixmap(dpi=200)
-                ocr_text = _run_ocr_on_image_bytes(pix.tobytes("png"))
-                if ocr_text:
-                    page_text = f"{page_text}\n{ocr_text}".strip() if page_text else ocr_text
+            if len(page_text) < 15:
+                if ocr_pages >= MAX_PDF_OCR_PAGES:
+                    profile.page_strategies[idx] = "OCR_SKIPPED"
+                    profile.warning = f"OCR limited to {MAX_PDF_OCR_PAGES} pages. Some scanned text may be missing."
+                else:
+                    ocr_pages += 1
+                    longest = max(fitz_page.rect.width, fitz_page.rect.height, 1)
+                    dpi = min(150, int(2400 * 72 / longest))
+                    if dpi < 1:
+                        raise QuarantineError("PDF page exceeds safe OCR dimensions.")
+                    pix = fitz_page.get_pixmap(dpi=dpi)
+                    ocr_text = _run_ocr_on_image_bytes(pix.tobytes("png"))
+                    page_text = f"{page_text}\n{ocr_text}".strip()
 
             if page_text:
                 page_outputs.append(page_text)
