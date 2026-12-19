@@ -88,6 +88,8 @@ export interface PaseMeta extends Partial<PipelineConfig>, SynthesisDetails {
 }
 
 export interface ChatResponse {
+  chat_id?: string;
+  chat_title?: string;
   answer: string;
   chunks_used: number;
   sources: { title_or_url: string; source_type: string; score: number }[];
@@ -103,3 +105,37 @@ export interface Turn {
 }
 
 export type Mode = "Scraping only" | "Global GAS²" | "Mounted sources" | "Web racks" | "Document shards";
+
+export interface ChatMounts {
+  shard_ids: string[];
+  rack_ids: string[];
+}
+
+export interface ChatSummary extends ChatMounts {
+  id: string;
+  title: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+  last_message_preview: string | null;
+}
+
+export interface SavedMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  sources: ChatResponse["sources"];
+  pase_meta: PaseMeta | null;
+  gas2_trace: ChatResponse["gas2_trace"];
+  chunks_used: number;
+  model: string;
+  provider: string | null;
+  online: boolean;
+  created_at: string;
+}
+
+export interface SavedChat extends ChatMounts {
+  id: string;
+  title: string;
+  messages: SavedMessage[];
+}

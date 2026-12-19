@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useRackActions } from "./scraping/useRackActions";
 import { API_BASE } from "@/lib/api";
-import type { Mode, MountedSource, Rack } from "./types";
+import type { ChatMounts, Mode, MountedSource, Rack } from "./types";
 
 async function load<T>(path: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(`${API_BASE}/api/${path}`, { signal });
@@ -10,8 +10,8 @@ async function load<T>(path: string, signal: AbortSignal): Promise<T> {
 }
 
 export function useSources(initialShards: string[], scrapingOnly: boolean) {
-  const [shardIds, setShardIds] = useState(initialShards);
-  const [titles, setTitles] = useState(new Map<string, string>());
+  const [selectedShards, setShardIds] = useState(initialShards);
+  const [titles, setTitles] = useState<Map<string, string> | null>(null);
   const [racks, setRacks] = useState<Rack[]>([]);
   const [selection, setSelection] = useState<string[] | null>(null);
   const [revision, setRevision] = useState(0);
@@ -29,7 +29,7 @@ export function useSources(initialShards: string[], scrapingOnly: boolean) {
         // Shard IDs remain valid when the optional title lookup is unavailable.
       });
     return () => controller.abort();
-  }, []);
+  }, [revision]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -68,17 +68,28 @@ export function useSources(initialShards: string[], scrapingOnly: boolean) {
     setRacks((items) => [rack, ...items]);
   }
 
-  function remove(source: MountedSource) {
-    if (source.kind === "rack") {
-      setSelection((ids) => (ids ?? []).filter((id) => id !== source.id));
-    } else {
-      setShardIds((ids) => ids.filter((id) => id !== source.id));
-    }
+  function remove(source: MountedSource): ChatMounts {
+    const mounts = {
+      shard_ids: source.kind === "shard" ? shardIds.filter(id => id !== source.id) : shardIds,
+      rack_ids: source.kind === "rack" ? rackIds.filter(id => id !== source.id) : rackIds,
+    };
+    setShardIds(mounts.shard_ids);
+    setSelection(mounts.rack_ids);
+    return mounts;
   }
 
-  const rackIds = selection ?? [];
+  const restore = useCallback((mounts: ChatMounts) => {
+    setShardIds(mounts.shard_ids);
+    setSelection(mounts.rack_ids);
+    setLoading(true);
+    setError("");
+    setRevision(value => value + 1);
+  }, []);
+
+  const shardIds = titles ? selectedShards.filter(id => titles.has(id)) : selectedShards;
+  const rackIds = (selection ?? []).filter(id => racks.some(rack => rack.id === id));
   const sources: MountedSource[] = [];
-  for (const id of shardIds) sources.push({ id, name: titles.get(id) || id, kind: "shard" });
+  for (const id of shardIds) sources.push({ id, name: titles?.get(id) || id, kind: "shard" });
   for (const id of rackIds) {
     const rack = racks.find((item) => item.id === id);
     sources.push({ id, name: rack?.name || id, kind: "rack" });
@@ -91,7 +102,7 @@ export function useSources(initialShards: string[], scrapingOnly: boolean) {
   else if (rackIds.length) mode = "Web racks";
 
   return {
-    shardIds, rackIds, sources, mode, remove,
+    shardIds, rackIds, sources, mode, remove, restore,
     library: {
       racks, rackIds, loading, error, refresh, actions, addRack, discardRack,
       apply: (ids: string[]) => setSelection(ids),
